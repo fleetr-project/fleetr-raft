@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-raft"
+version = "0.0.0"
+edition = "2021"
+description = "Sans-IO Raft consensus (pre-vote, check-quorum, ReadIndex, learner, single-server membership change) with a deterministic simulator."
+publish = false
