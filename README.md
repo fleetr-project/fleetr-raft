@@ -8,9 +8,9 @@ Part of [fleetr](https://github.com/fleetr-project/fleetr). Goals, rules and the
 Run the quality gate with `bash scripts/check.sh`.
 
 ## Status
-- `Node::step(Input) -> Output`: leader election with pre-vote and log replication. The host contract (persist, send, apply order) is in the crate docs.
-- `sim`: seeded deterministic simulator (virtual clock, drop/delay/reorder/partition, crash/restart from persisted state) that checks election safety, log matching, leader completeness and state machine safety after every step, then heals faults and requires convergence.
-- Tests: `cargo test` runs 1000 seeds; `cargo test --release -- --include-ignored` adds 3000 longer seeds.
-- Not yet: snapshots, check-quorum, ReadIndex, learners, membership change (fleetr-raft#2).
+- `Node::step(Input) -> Output`: leader election with pre-vote and check-quorum, log replication, snapshots (`Input::Compact`, InstallSnapshot), ReadIndex reads (`Input::ReadIndex`), learners and single-server membership change (`Input::ProposeConf`). The host contract (snapshot, persist, send, apply, read order) is in the crate docs.
+- `sim`: seeded deterministic simulator (virtual clock, drop/delay/reorder/partition, crash/restart from persisted state, compaction, reads at possibly deposed leaders, random membership changes over a pool of spare nodes) that checks election safety, log matching, leader completeness, state machine safety (including snapshot images) and read linearizability after every step, then heals faults and requires every member to converge.
+- Tests: `cargo test` runs 1000 seeds; `cargo test --release -- --include-ignored` adds 3000 longer seeds. The sweeps also assert that snapshots, reads and membership changes were actually exercised.
+- Not yet: joint consensus (Phase 2), leadership transfer, chunked snapshot transfer (see the `shortcut:` comments).
 
-Hypothesis: random fault injection alone rarely produces the Raft paper's Figure 8 scenario (committing an old-term entry) or a heartbeat committing an unverified suffix; mutating those checks did not fail the 1000-seed sweep. Both are covered by targeted unit tests instead. Verify by re-running the mutation (remove the term check in `maybe_commit`) against `tests/sim.rs` after simulator changes.
+Hypothesis: random fault injection alone rarely produces the Raft paper's Figure 8 scenario (committing an old-term entry), a heartbeat committing an unverified suffix, counting votes from non-voters, a snapshot recording a later membership, or a conf change proposed before the leader committed in its term; mutating those checks did not fail the 1000-seed sweep. Each is covered by a targeted unit test instead. Verify by re-running the mutations against `tests/sim.rs` after simulator changes.
