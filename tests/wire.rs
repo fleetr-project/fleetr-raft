@@ -306,13 +306,16 @@ fn wire_round_trips_simulated_traffic() {
     assert!(delivered > 50, "only {delivered} messages delivered");
     for kind in [
         "prevote",
+        "prevote_resp",
         "vote",
+        "vote_resp",
         "append",
         "append_conf",
         "heartbeat",
         "append_resp",
         "snapshot",
         "read_probe",
+        "read_probe_resp",
     ] {
         assert!(
             seen.contains(kind),
@@ -381,6 +384,41 @@ fn wire_layout_is_stable() {
     assert_eq!(Message::decode(&hex(&append_hex)), Ok(append));
     assert_eq!(snapshot.encode(), hex(&snapshot_hex));
     assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot));
+
+    // Fixed-width bodies, with distinct field values so a swap shows.
+    let fixed = [
+        (
+            Body::PreVote {
+                last_index: 0x11,
+                last_term: 0x22,
+            },
+            "00 0000000000000011 0000000000000022",
+        ),
+        (Body::PreVoteResp { granted: true }, "01 01"),
+        (
+            Body::Vote {
+                last_index: 0x33,
+                last_term: 0x44,
+            },
+            "02 0000000000000033 0000000000000044",
+        ),
+        (Body::VoteResp { granted: false }, "03 00"),
+        (
+            Body::AppendResp {
+                success: true,
+                index: 0x55,
+            },
+            "05 01 0000000000000055",
+        ),
+        (Body::ReadProbe { seq: 0x66 }, "07 0000000000000066"),
+        (Body::ReadProbeResp { seq: 0x77 }, "08 0000000000000077"),
+    ];
+    for (body, tail) in fixed {
+        let m = msg_at(1, 2, 3, body);
+        let bytes = hex(&format!("{HEAD} {tail}"));
+        assert_eq!(m.encode(), bytes, "{m:?}");
+        assert_eq!(Message::decode(&bytes), Ok(m));
+    }
 
     // Tag byte of every body, at offset 25 (version + three u64).
     let tags: Vec<u8> = every_body().iter().map(|m| m.encode()[25]).collect();
