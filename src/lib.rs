@@ -41,6 +41,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod sim;
+mod wire;
+
+pub use wire::{DecodeError, VERSION as WIRE_VERSION};
 
 pub type NodeId = u64;
 pub type Term = u64;
