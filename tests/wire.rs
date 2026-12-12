@@ -1,0 +1,303 @@
+//! Wire encoding of Raft messages.
+
+use fleetr_raft::{
+    Body, Config, DecodeError, Entry, Input, Membership, Message, Node, NodeId, Snapshot,
+    WIRE_VERSION,
+};
+use std::collections::{BTreeSet, VecDeque};
+
+fn set(ids: &[NodeId]) -> BTreeSet<NodeId> {
+    ids.iter().copied().collect()
+}
+
+fn msg(body: Body) -> Message {
+    Message {
+        from: 1,
+        to: 2,
+        term: u64::MAX - 3,
+        body,
+    }
+}
+
+fn every_body() -> Vec<Message> {
+    let conf = Membership {
+        voters: set(&[1, 2, 3]),
+        learners: set(&[9, u64::MAX]),
+    };
+    vec![
+        msg(Body::PreVote {
+            last_index: 7,
+            last_term: 3,
+        }),
+        msg(Body::PreVoteResp { granted: true }),
+        msg(Body::PreVoteResp { granted: false }),
+        msg(Body::Vote {
+            last_index: u64::MAX,
+            last_term: 0,
+        }),
+        msg(Body::VoteResp { granted: true }),
+        msg(Body::VoteResp { granted: false }),
+        msg(Body::Append {
+            prev_index: 4,
+            prev_term: 2,
+            entries: vec![],
+            commit: 4,
+        }),
+        msg(Body::Append {
+            prev_index: 4,
+            prev_term: 2,
+            entries: vec![
+                Entry {
+                    term: 2,
+                    index: 5,
+                    data: b"hello".to_vec(),
+                    conf: None,
+                },
+                Entry {
+                    term: 3,
+                    index: 6,
+                    data: vec![],
+                    conf: Some(conf.clone()),
+                },
+                Entry {
+                    term: 3,
+                    index: 7,
+                    data: vec![0, 255, 7],
+                    conf: Some(Membership::default()),
+                },
+            ],
+            commit: 5,
+        }),
+        msg(Body::AppendResp {
+            success: true,
+            index: 9,
+        }),
+        msg(Body::AppendResp {
+            success: false,
+            index: 0,
+        }),
+        msg(Body::Snapshot(Snapshot {
+            index: 100,
+            term: 4,
+            membership: conf,
+            data: vec![1; 300],
+        })),
+        msg(Body::ReadProbe { seq: 42 }),
+        msg(Body::ReadProbeResp { seq: 43 }),
+    ]
+}
+
+#[test]
+fn wire_round_trips_every_body() {
+    for m in every_body() {
+        let bytes = m.encode();
+        assert_eq!(bytes[0], WIRE_VERSION);
+        assert_eq!(Message::decode(&bytes), Ok(m.clone()), "{m:?}");
+    }
+}
+
+#[test]
+fn wire_rejects_malformed_input() {
+    for m in every_body() {
+        let bytes = m.encode();
+        for n in 0..bytes.len() {
+            assert!(
+                Message::decode(&bytes[..n]).is_err(),
+                "prefix of {n}/{} bytes accepted for {m:?}",
+                bytes.len()
+            );
+        }
+        let mut bad = bytes.clone();
+        bad[0] = WIRE_VERSION + 1;
+        assert_eq!(
+            Message::decode(&bad),
+            Err(DecodeError::BadVersion(WIRE_VERSION + 1))
+        );
+        // Byte 25 is the body tag (version + three u64).
+        let mut bad = bytes.clone();
+        bad[25] = 200;
+        assert_eq!(Message::decode(&bad), Err(DecodeError::BadTag(200)));
+        let mut bad = bytes;
+        bad.push(0);
+        assert_eq!(Message::decode(&bad), Err(DecodeError::TrailingBytes));
+    }
+}
+
+#[test]
+fn wire_rejects_oversized_lengths_without_allocating() {
+    // An Append claiming u32::MAX entries, and a Snapshot claiming u32::MAX
+    // bytes of data, in a few dozen bytes of input.
+    let mut append = msg(Body::Append {
+        prev_index: 0,
+        prev_term: 0,
+        entries: vec![],
+        commit: 0,
+    })
+    .encode();
+    let n = append.len();
+    append[n - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(Message::decode(&append), Err(DecodeError::Truncated));
+
+    let mut snap = msg(Body::Snapshot(Snapshot::default())).encode();
+    let n = snap.len();
+    snap[n - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(Message::decode(&snap), Err(DecodeError::Truncated));
+
+    // A non-0/1 flag is malformed, not "true".
+    let mut resp = msg(Body::VoteResp { granted: true }).encode();
+    let n = resp.len();
+    resp[n - 1] = 2;
+    assert_eq!(Message::decode(&resp), Err(DecodeError::BadTag(2)));
+}
+
+/// Drive a 3-node cluster with every message passed through the wire
+/// encoding, including a snapshot for a node that missed compacted entries
+/// and a membership change.
+#[test]
+fn wire_round_trips_simulated_traffic() {
+    let voters = vec![1, 2, 3];
+    let mut nodes: Vec<Node> = voters
+        .iter()
+        .map(|&id| {
+            Node::new(Config {
+                id,
+                voters: voters.clone(),
+                election_ticks: 10,
+                heartbeat_ticks: 2,
+                seed: 17 + id,
+            })
+        })
+        .collect();
+    let mut queue: VecDeque<Message> = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let mut cut_off: Option<NodeId> = Some(3);
+    let mut delivered = 0u32;
+
+    fn pump(
+        nodes: &mut [Node],
+        queue: &mut VecDeque<Message>,
+        seen: &mut BTreeSet<&'static str>,
+        cut_off: Option<NodeId>,
+        delivered: &mut u32,
+    ) {
+        while let Some(m) = queue.pop_front() {
+            let bytes = m.encode();
+            let back = Message::decode(&bytes).expect("decode delivered message");
+            assert_eq!(back, m);
+            seen.insert(match &m.body {
+                Body::PreVote { .. } => "prevote",
+                Body::PreVoteResp { .. } => "prevote_resp",
+                Body::Vote { .. } => "vote",
+                Body::VoteResp { .. } => "vote_resp",
+                Body::Append { entries, .. } if !entries.is_empty() => "append",
+                Body::Append { .. } => "heartbeat",
+                Body::AppendResp { .. } => "append_resp",
+                Body::Snapshot(_) => "snapshot",
+                Body::ReadProbe { .. } => "read_probe",
+                Body::ReadProbeResp { .. } => "read_probe_resp",
+            });
+            if Some(m.to) == cut_off || Some(m.from) == cut_off {
+                continue;
+            }
+            *delivered += 1;
+            let out = nodes[m.to as usize - 1].step(Input::Message(back));
+            queue.extend(out.messages);
+        }
+    }
+
+    let step = |nodes: &mut Vec<Node>,
+                queue: &mut VecDeque<Message>,
+                seen: &mut BTreeSet<&'static str>,
+                cut_off: Option<NodeId>,
+                input: Input,
+                to: usize,
+                delivered: &mut u32| {
+        let out = nodes[to].step(input);
+        queue.extend(out.messages);
+        pump(nodes, queue, seen, cut_off, delivered);
+    };
+
+    for _ in 0..60 {
+        for i in 0..3 {
+            step(
+                &mut nodes,
+                &mut queue,
+                &mut seen,
+                cut_off,
+                Input::Tick,
+                i,
+                &mut delivered,
+            );
+        }
+    }
+    let leader = nodes
+        .iter()
+        .find(|n| n.leader() == Some(n.id()))
+        .expect("a leader is elected")
+        .id() as usize
+        - 1;
+    for k in 0..10u8 {
+        step(
+            &mut nodes,
+            &mut queue,
+            &mut seen,
+            cut_off,
+            Input::Propose(vec![k; 5]),
+            leader,
+            &mut delivered,
+        );
+    }
+    step(
+        &mut nodes,
+        &mut queue,
+        &mut seen,
+        cut_off,
+        Input::ReadIndex(1),
+        leader,
+        &mut delivered,
+    );
+    // Compact the leader's log (data is opaque to Raft), then reconnect the
+    // lagging node so it needs a snapshot.
+    let commit = nodes[leader].commit();
+    step(
+        &mut nodes,
+        &mut queue,
+        &mut seen,
+        cut_off,
+        Input::Compact {
+            index: commit,
+            data: vec![9; 40],
+        },
+        leader,
+        &mut delivered,
+    );
+    cut_off = None;
+    for _ in 0..40 {
+        for i in 0..3 {
+            step(
+                &mut nodes,
+                &mut queue,
+                &mut seen,
+                cut_off,
+                Input::Tick,
+                i,
+                &mut delivered,
+            );
+        }
+    }
+    assert!(delivered > 50, "only {delivered} messages delivered");
+    for kind in [
+        "prevote",
+        "vote",
+        "append",
+        "heartbeat",
+        "append_resp",
+        "snapshot",
+        "read_probe",
+    ] {
+        assert!(
+            seen.contains(kind),
+            "traffic never carried {kind}: {seen:?}"
+        );
+    }
+}
