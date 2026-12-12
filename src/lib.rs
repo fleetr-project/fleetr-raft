@@ -1419,6 +1419,39 @@ mod tests {
     }
 
     #[test]
+    fn check_quorum_ignores_contact_from_learners() {
+        // 3 voters and 2 learners, restored from a snapshot that carries the
+        // membership.
+        let snap = Snapshot {
+            index: 1,
+            term: 1,
+            membership: Membership {
+                voters: voters(&[1, 2, 3]),
+                learners: voters(&[4, 5]),
+            },
+            data: vec![],
+        };
+        let hs = HardState {
+            term: 1,
+            voted_for: None,
+        };
+        let mut l = Node::restore(cfg(1, 3), hs, Some(snap), vec![]);
+        elect(&mut l);
+        let last = l.last_index();
+        // Learners answer every period, voters stay silent.
+        for _ in 0..10 {
+            ack(&mut l, 4, last);
+            ack(&mut l, 5, last);
+            l.step(Input::Tick);
+        }
+        assert_eq!(
+            (l.role(), l.leader()),
+            (Role::Follower, None),
+            "learner contact alone is not a quorum"
+        );
+    }
+
+    #[test]
     fn read_index_needs_current_term_commit_and_quorum() {
         let mut l = Node::new(cfg(1, 3));
         elect(&mut l);
