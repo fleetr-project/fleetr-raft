@@ -1146,6 +1146,81 @@ mod tests {
         );
     }
 
+    /// A follower whose commit is 1 but whose log holds an unverified,
+    /// divergent term-1 suffix at indexes 2..=4.
+    fn follower_with_divergent_suffix() -> Node {
+        let mut f = restore(
+            cfg(2, 3),
+            HardState {
+                term: 1,
+                voted_for: None,
+            },
+            vec![e(1, 1), e(1, 2), e(1, 3), e(1, 4)],
+        );
+        let append = Body::Append {
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![e(1, 1)],
+            commit: 1,
+        };
+        f.step(msg(1, 2, 1, append));
+        assert_eq!((f.commit(), f.last_index()), (1, 4));
+        f
+    }
+
+    #[test]
+    fn append_below_commit_replies_with_commit_not_last_index() {
+        let mut f = follower_with_divergent_suffix();
+        let stale = Body::Append {
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![],
+            commit: 0,
+        };
+        let out = f.step(msg(1, 2, 3, stale));
+        assert_eq!(
+            out.messages[0].body,
+            Body::AppendResp {
+                success: true,
+                index: 1
+            },
+            "must report the commit index, never the unverified last index"
+        );
+    }
+
+    #[test]
+    fn append_below_commit_reply_never_lets_leader_commit_unverified_entries() {
+        // Leader 1 has [t1 i1, t2 i2, t2 i3] and wins term 3 with a no-op at 4.
+        let mut l = restore(
+            cfg(1, 3),
+            HardState {
+                term: 2,
+                voted_for: None,
+            },
+            vec![e(1, 1), e(2, 2), e(2, 3)],
+        );
+        while l.role() != Role::PreCandidate {
+            l.step(Input::Tick);
+        }
+        l.step(msg(3, 1, 3, Body::PreVoteResp { granted: true }));
+        l.step(msg(3, 1, 3, Body::VoteResp { granted: true }));
+        assert_eq!((l.role(), l.term(), l.last_index()), (Role::Leader, 3, 4));
+        // A reordered Append from this leader reaches follower 2 with
+        // prev_index below the follower's commit; feed its reply back.
+        let mut f = follower_with_divergent_suffix();
+        let stale = Body::Append {
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![],
+            commit: 0,
+        };
+        let reply = f.step(msg(1, 2, 3, stale)).messages.remove(0);
+        l.step(Input::Message(reply));
+        // Follower 2 holds a different index 4 (term 1); counting it as a
+        // match would commit the leader's term-3 no-op on a false majority.
+        assert_eq!(l.commit(), 0);
+    }
+
     #[test]
     fn heartbeat_does_not_commit_unverified_suffix() {
         // Index 2 and 3 are stale; the leader's commit 3 refers to its own entries.
