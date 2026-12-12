@@ -4,6 +4,8 @@
 //! big-endian. Variable-length parts carry a `u32` length or count prefix.
 //! [`Message::decode`] never panics and never allocates more than the input
 //! length justifies: every count is checked against the bytes that remain.
+//! Decoding is not canonical: member id sets are rebuilt as sets, so duplicate
+//! or unsorted ids in the input are accepted and merged.
 
 use crate::{Body, Entry, Index, Membership, Message, NodeId, Snapshot, Term};
 use std::collections::BTreeSet;

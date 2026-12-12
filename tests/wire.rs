@@ -1,8 +1,8 @@
 //! Wire encoding of Raft messages.
 
 use fleetr_raft::{
-    Body, Config, DecodeError, Entry, Input, Membership, Message, Node, NodeId, Snapshot,
-    WIRE_VERSION,
+    Body, ConfChange, Config, DecodeError, Entry, Input, Membership, Message, Node, NodeId,
+    Snapshot, WIRE_VERSION,
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -152,7 +152,12 @@ fn wire_rejects_oversized_lengths_without_allocating() {
 
 /// Drive a 3-node cluster with every message passed through the wire
 /// encoding, including a snapshot for a node that missed compacted entries
-/// and a membership change.
+/// and an `AddLearner` change whose `conf: Some(..)` entry crosses the wire.
+///
+/// shortcut: this is a hand-rolled fault-free loop, not the `fleetr-sim`
+/// harness from `tests/sim.rs`, which lives in another test crate and is not
+/// shared. Revisit by moving the harness into `tests/common/` when a second
+/// test needs it.
 #[test]
 fn wire_round_trips_simulated_traffic() {
     let voters = vec![1, 2, 3];
@@ -189,6 +194,9 @@ fn wire_round_trips_simulated_traffic() {
                 Body::PreVoteResp { .. } => "prevote_resp",
                 Body::Vote { .. } => "vote",
                 Body::VoteResp { .. } => "vote_resp",
+                Body::Append { entries, .. } if entries.iter().any(|e| e.conf.is_some()) => {
+                    "append_conf"
+                }
                 Body::Append { entries, .. } if !entries.is_empty() => "append",
                 Body::Append { .. } => "heartbeat",
                 Body::AppendResp { .. } => "append_resp",
@@ -196,7 +204,8 @@ fn wire_round_trips_simulated_traffic() {
                 Body::ReadProbe { .. } => "read_probe",
                 Body::ReadProbeResp { .. } => "read_probe_resp",
             });
-            if Some(m.to) == cut_off || Some(m.from) == cut_off {
+            // Node 4 is only a membership-change target: it has no Node here.
+            if m.to as usize > nodes.len() || Some(m.to) == cut_off || Some(m.from) == cut_off {
                 continue;
             }
             *delivered += 1;
@@ -252,6 +261,15 @@ fn wire_round_trips_simulated_traffic() {
         &mut queue,
         &mut seen,
         cut_off,
+        Input::ProposeConf(ConfChange::AddLearner(4)),
+        leader,
+        &mut delivered,
+    );
+    step(
+        &mut nodes,
+        &mut queue,
+        &mut seen,
+        cut_off,
         Input::ReadIndex(1),
         leader,
         &mut delivered,
@@ -290,6 +308,7 @@ fn wire_round_trips_simulated_traffic() {
         "prevote",
         "vote",
         "append",
+        "append_conf",
         "heartbeat",
         "append_resp",
         "snapshot",
@@ -299,5 +318,81 @@ fn wire_round_trips_simulated_traffic() {
             seen.contains(kind),
             "traffic never carried {kind}: {seen:?}"
         );
+    }
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Pins the byte layout: a change that encode and decode agree on still
+/// breaks every peer running the previous build, so round trips cannot catch
+/// it. Changing these vectors means changing `WIRE_VERSION`.
+#[test]
+fn wire_layout_is_stable() {
+    let append = msg_at(
+        1,
+        2,
+        3,
+        Body::Append {
+            prev_index: 4,
+            prev_term: 5,
+            entries: vec![Entry {
+                term: 6,
+                index: 7,
+                data: b"ab".to_vec(),
+                conf: Some(Membership {
+                    voters: set(&[1, 2]),
+                    learners: set(&[9]),
+                }),
+            }],
+            commit: 8,
+        },
+    );
+    let snapshot = msg_at(
+        1,
+        2,
+        3,
+        Body::Snapshot(Snapshot {
+            index: 10,
+            term: 2,
+            membership: Membership {
+                voters: set(&[1]),
+                learners: set(&[]),
+            },
+            data: vec![0xAA, 0xBB],
+        }),
+    );
+    const HEAD: &str = "01 0000000000000001 0000000000000002 0000000000000003";
+    let append_hex = format!(
+        "{HEAD} 04 0000000000000004 0000000000000005 0000000000000008 00000001 \
+         0000000000000006 0000000000000007 00000002 6162 01 \
+         00000002 0000000000000001 0000000000000002 00000001 0000000000000009"
+    );
+    let snapshot_hex = format!(
+        "{HEAD} 06 000000000000000a 0000000000000002 \
+         00000001 0000000000000001 00000000 00000002 aabb"
+    );
+    assert_eq!(append.encode(), hex(&append_hex));
+    assert_eq!(Message::decode(&hex(&append_hex)), Ok(append));
+    assert_eq!(snapshot.encode(), hex(&snapshot_hex));
+    assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot));
+
+    // Tag byte of every body, at offset 25 (version + three u64).
+    let tags: Vec<u8> = every_body().iter().map(|m| m.encode()[25]).collect();
+    assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8]);
+    assert_eq!(WIRE_VERSION, 1);
+}
+
+fn msg_at(from: NodeId, to: NodeId, term: u64, body: Body) -> Message {
+    Message {
+        from,
+        to,
+        term,
+        body,
     }
 }
