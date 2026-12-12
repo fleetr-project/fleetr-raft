@@ -1070,6 +1070,57 @@ mod tests {
     }
 
     #[test]
+    fn pre_vote_is_refused_while_the_leader_lease_is_live() {
+        // A removed or rejoining node with an up-to-date log must not be able
+        // to depose a healthy leader: the follower refuses until it has not
+        // heard from the leader for a full election timeout.
+        let mut n = Node::new(cfg(1, 3));
+        let heartbeat = Body::Append {
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![],
+            commit: 0,
+        };
+        n.step(msg(2, 1, 1, heartbeat));
+        assert_eq!((n.role(), n.term()), (Role::Follower, 1));
+        let pre_vote = || {
+            msg(
+                3,
+                1,
+                2,
+                Body::PreVote {
+                    last_index: 0,
+                    last_term: 0,
+                },
+            )
+        };
+        let granted = |out: &Output| match out.messages.as_slice() {
+            [m] => match m.body {
+                Body::PreVoteResp { granted } => granted,
+                ref b => panic!("unexpected reply {b:?}"),
+            },
+            other => panic!("expected one reply, got {other:?}"),
+        };
+        assert!(!granted(&n.step(pre_vote())), "leader lease is live");
+        // Stay inside the lease: still refused just before it expires.
+        for _ in 0..n.cfg.election_ticks - 1 {
+            n.step(Input::Tick);
+        }
+        assert_eq!(n.role(), Role::Follower);
+        assert!(!granted(&n.step(pre_vote())), "lease has one tick left");
+        // One more silent tick completes the lease: the same pre-vote is granted.
+        n.step(Input::Tick);
+        let out = n.step(pre_vote());
+        let resp = out
+            .messages
+            .iter()
+            .find(|m| m.to == 3)
+            .expect("reply to the candidate");
+        assert_eq!(resp.body, Body::PreVoteResp { granted: true });
+        assert_eq!(resp.term, 2, "granted pre-vote carries the proposed term");
+    }
+
+    #[test]
     fn pre_vote_does_not_bump_term() {
         let mut n = Node::new(cfg(1, 3));
         for _ in 0..100 {
