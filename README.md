@@ -9,7 +9,7 @@ Run the quality gate with `bash scripts/check.sh`.
 
 ## Status
 - `Node::step(Input) -> Output`: leader election with pre-vote and check-quorum, log replication, snapshots (`Input::Compact`, InstallSnapshot), ReadIndex reads (`Input::ReadIndex`), learners and single-server membership change (`Input::ProposeConf`). The host contract (snapshot, persist, send, apply, read order) is in the crate docs.
-- `sim`: seeded deterministic simulator (virtual clock, drop/delay/reorder/partition, crash/restart from persisted state, compaction, reads at possibly deposed leaders, random membership changes over a pool of spare nodes) that checks election safety, log matching, leader completeness, state machine safety (including snapshot images) and read linearizability after every step, then heals faults and requires every member to converge.
+- `tests/sim.rs`: Raft hosts on the shared `fleetr-sim` harness (dev-dependency: virtual clock, seeded PRNG, drop/duplicate/delay/reorder/partition, crash/restart from persisted state) plus a workload of compaction, reads at possibly deposed leaders and random membership changes over a pool of spare nodes. A shared checker verifies election safety, log matching, leader completeness, state machine safety (including snapshot images) and read linearizability as outputs happen, then faults heal and every member must converge. `src/sim.rs` keeps only the old `Rng` for fleetr-store and fleetr-api tests (`shortcut:`).
 - Tests: `cargo test` runs 1000 seeds; `cargo test --release -- --include-ignored` adds 3000 longer seeds. The sweeps also assert that snapshots, reads and membership changes were actually exercised.
 - Not yet: joint consensus (Phase 2), leadership transfer, chunked snapshot transfer (see the `shortcut:` comments).
 
