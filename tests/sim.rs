@@ -186,6 +186,12 @@ impl Host {
     /// output against the global view.
     fn process(&mut self, out: Output, c: &mut Checker) -> Vec<Message> {
         let id = self.raft.id();
+        if out.rejected > 0 {
+            c.fail(format!(
+                "validation: node {id} rejected {} message(s) from correct peers",
+                out.rejected
+            ));
+        }
         if let Some(s) = out.snapshot {
             let image = c.image(&s);
             if image.len() as Index != s.index || image[..] != c.committed[..image.len()] {

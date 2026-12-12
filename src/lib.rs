@@ -208,6 +208,10 @@ pub struct Output {
     /// apply to the current membership).
     pub proposed: Option<Index>,
     pub reads: Vec<ReadState>,
+    /// Peer messages dropped because they were malformed or violated the
+    /// protocol (for example an `Append` with non-contiguous entries, or a
+    /// second leader in our term while we lead). Always 0 among correct peers.
+    pub rejected: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -736,6 +740,15 @@ impl Node {
                 }
                 return;
             }
+            Body::Append {
+                prev_index,
+                prev_term,
+                ref entries,
+                ..
+            } if !append_ok(m.term, prev_index, prev_term, entries) => {
+                self.out.rejected += 1;
+                return;
+            }
             _ => {}
         }
 
@@ -801,7 +814,9 @@ impl Node {
             }
             Body::Snapshot(s) => self.on_snapshot(m.from, s),
             Body::ReadProbe { seq } => {
-                self.follow(m.from);
+                if !self.follow(m.from) {
+                    return;
+                }
                 self.send(m.from, self.term, Body::ReadProbeResp { seq });
             }
             Body::ReadProbeResp { seq } => {
@@ -815,15 +830,21 @@ impl Node {
         }
     }
 
-    /// Record contact from the leader of the current term.
-    fn follow(&mut self, leader: NodeId) {
-        assert_ne!(self.role, Role::Leader, "two leaders in term {}", self.term);
+    /// Record contact from the leader of the current term. Returns false, and
+    /// counts the message as rejected, if we lead this term ourselves: a peer
+    /// claiming the same term's leadership is broken, not a reason to crash.
+    fn follow(&mut self, leader: NodeId) -> bool {
+        if self.role == Role::Leader {
+            self.out.rejected += 1;
+            return false;
+        }
         if self.role != Role::Follower {
             self.become_follower(self.term, Some(leader));
         } else {
             self.leader = Some(leader);
             self.reset_timer();
         }
+        true
     }
 
     fn on_append(
@@ -834,7 +855,9 @@ impl Node {
         entries: Vec<Entry>,
         commit: Index,
     ) {
-        self.follow(from);
+        if !self.follow(from) {
+            return;
+        }
         if prev_index < self.commit {
             // Our committed prefix (possibly compacted) is in every current
             // leader's log; ask for what follows it.
@@ -858,6 +881,8 @@ impl Node {
             match self.term_at(e.index) {
                 Some(t) if t == e.term => continue,
                 Some(_) => {
+                    // append_ok and the prev_index check above put every entry
+                    // past our commit, so this is a local bug, not a peer's.
                     assert!(e.index > self.commit, "conflict at committed index");
                     self.log.truncate((e.index - self.snap.index - 1) as usize);
                 }
@@ -880,7 +905,9 @@ impl Node {
     }
 
     fn on_snapshot(&mut self, from: NodeId, s: Snapshot) {
-        self.follow(from);
+        if !self.follow(from) {
+            return;
+        }
         if s.index > self.commit {
             if self.term_at(s.index) == Some(s.term) {
                 self.log.drain(..(s.index - self.snap.index) as usize);
@@ -905,6 +932,11 @@ impl Node {
         let (Some(&matched), Some(&next)) = (self.matched.get(&from), self.next.get(&from)) else {
             return;
         };
+        if success && index > self.last_index() {
+            // A follower cannot match entries we never had.
+            self.out.rejected += 1;
+            return;
+        }
         if success {
             if index > matched {
                 self.matched.insert(from, index);
@@ -919,7 +951,7 @@ impl Node {
             }
         } else {
             // Stale rejections can only move next down to matched + 1.
-            let n = next.min(index + 1).max(matched + 1);
+            let n = next.min(index.saturating_add(1)).max(matched + 1);
             if n != next {
                 self.next.insert(from, n);
                 self.send_append(from);
@@ -927,6 +959,21 @@ impl Node {
         }
     }
 }
+/// Shape check for an `Append` from a peer: `prev_term` is 0 iff `prev_index`
+/// is 0, and entries are contiguous from `prev_index + 1` with terms that are
+/// at least 1, non-decreasing from `prev_term`, and not above the message term.
+fn append_ok(term: Term, prev_index: Index, prev_term: Term, entries: &[Entry]) -> bool {
+    if (prev_index == 0) != (prev_term == 0) {
+        return false;
+    }
+    let (mut index, mut last_term) = (prev_index, prev_term.max(1));
+    entries.iter().all(|e| {
+        let ok = Some(e.index) == index.checked_add(1) && last_term <= e.term && e.term <= term;
+        (index, last_term) = (e.index, e.term);
+        ok
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,5 +1492,99 @@ mod tests {
         assert_eq!(r.membership(), l.membership());
         let r = Node::restore(cfg(1, 1), l.hard_state(), l.snapshot().cloned(), vec![]);
         assert_eq!(r.membership().learners, voters(&[2]));
+    }
+
+    #[test]
+    fn malformed_append_is_dropped_without_touching_the_follower() {
+        let log = vec![e(1, 1), e(2, 2), e(2, 3)];
+        let hs = HardState {
+            term: 3,
+            voted_for: None,
+        };
+        let append = |prev_index, prev_term, entries| Body::Append {
+            prev_index,
+            prev_term,
+            entries,
+            commit: 3,
+        };
+        let cases = [
+            ("prev_term without prev_index", append(0, 2, vec![e(1, 1)])),
+            ("prev_index without prev_term", append(1, 0, vec![e(1, 2)])),
+            ("first entry not at prev + 1", append(1, 1, vec![e(2, 1)])),
+            ("gap", append(3, 2, vec![e(3, 5)])),
+            ("repeated index", append(1, 1, vec![e(2, 2), e(2, 2)])),
+            ("term below prev_term", append(3, 2, vec![e(1, 4)])),
+            ("decreasing terms", append(1, 1, vec![e(3, 2), e(2, 3)])),
+            ("term above message term", append(3, 2, vec![e(6, 4)])),
+            ("term 0 entry", append(0, 0, vec![e(0, 1)])),
+            ("index overflow", append(Index::MAX, 1, vec![e(1, 0)])),
+        ];
+        for (name, body) in cases {
+            // At the current term and at a newer one: neither may move the term.
+            for term in [3, 5] {
+                let mut n = restore(cfg(1, 3), hs, log.clone());
+                let out = n.step(msg(2, 1, term, body.clone()));
+                assert_eq!(out.rejected, 1, "{name} at term {term}");
+                assert_eq!(n.log(), &log[..], "{name} at term {term}");
+                assert_eq!((n.term(), n.commit()), (3, 0), "{name} at term {term}");
+                assert!(out.messages.is_empty() && out.persist.is_empty(), "{name}");
+            }
+        }
+        // The same node still accepts a well-formed append.
+        let mut n = restore(cfg(1, 3), hs, log.clone());
+        let out = n.step(msg(2, 1, 3, append(3, 2, vec![e(3, 4)])));
+        assert_eq!((out.rejected, n.last_index()), (0, 4));
+    }
+
+    #[test]
+    fn malformed_second_leader_is_dropped_by_the_leader() {
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        let (term, log) = (l.term(), l.log().to_vec());
+        let snap = Snapshot {
+            index: 5,
+            term,
+            membership: l.membership().clone(),
+            data: vec![],
+        };
+        let bodies = [
+            Body::Append {
+                prev_index: 1,
+                prev_term: term,
+                entries: vec![e(term, 2)],
+                commit: 2,
+            },
+            Body::Snapshot(snap),
+            Body::ReadProbe { seq: 1 },
+        ];
+        for body in bodies {
+            let out = l.step(msg(2, 1, term, body.clone()));
+            assert_eq!(out.rejected, 1, "{body:?}");
+            assert!(out.messages.is_empty(), "{body:?}");
+            assert_eq!((l.role(), l.term()), (Role::Leader, term));
+            assert_eq!((l.log(), l.commit()), (&log[..], 0));
+        }
+    }
+
+    #[test]
+    fn malformed_append_resp_is_dropped_by_the_leader() {
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        let log = l.log().to_vec();
+        // Success beyond our log would commit or send entries we do not have.
+        let out = ack(&mut l, 2, 7);
+        assert_eq!(out.rejected, 1);
+        assert!(out.messages.is_empty() && out.apply.is_empty());
+        assert_eq!((l.log(), l.commit()), (&log[..], 0));
+        // A failure hint at the top of the index range must not overflow.
+        let body = Body::AppendResp {
+            success: false,
+            index: Index::MAX,
+        };
+        let out = l.step(msg(2, 1, l.term(), body));
+        assert_eq!(out.rejected, 0);
+        assert_eq!(l.role(), Role::Leader);
+        // The follower can still catch up normally afterwards.
+        assert_eq!(ack(&mut l, 2, 1).apply.len(), 1);
     }
 }
