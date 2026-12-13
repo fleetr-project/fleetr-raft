@@ -298,7 +298,7 @@ impl Node {
             );
         }
         let mut n = Node {
-            rng: cfg.seed | 1,
+            rng: mix_seed(cfg.seed),
             cfg,
             term: hs.term,
             voted_for: hs.voted_for,
@@ -975,6 +975,21 @@ fn append_ok(term: Term, prev_index: Index, prev_term: Term, entries: &[Entry]) 
         (index, last_term) = (e.index, e.term);
         ok
     })
+}
+
+/// Derive the xorshift state from a user seed with splitmix64, so that
+/// distinct seeds (including ones differing only in the lowest bit) give
+/// distinct states. xorshift needs a non-zero state.
+fn mix_seed(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if z == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        z
+    }
 }
 
 #[cfg(test)]
@@ -1748,5 +1763,38 @@ mod tests {
         assert_eq!(l.role(), Role::Leader);
         // The follower can still catch up normally afterwards.
         assert_eq!(ack(&mut l, 2, 1).apply.len(), 1);
+    }
+
+    #[test]
+    fn seeds_give_distinct_first_election_timeouts() {
+        // A wide timeout range, so that distinct states collide only with
+        // negligible probability (the default range has 10 values for 16 seeds).
+        let first: Vec<u32> = (1..=16u64)
+            .map(|seed| {
+                let mut n = Node::new(Config {
+                    election_ticks: 1 << 30,
+                    seed,
+                    ..cfg(1, 3)
+                });
+                n.reset_timer();
+                n.timeout
+            })
+            .collect();
+        for i in 0..first.len() {
+            for j in i + 1..first.len() {
+                assert_ne!(first[i], first[j], "seeds {} and {} collide", i + 1, j + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn seeds_zero_still_runs_the_prng() {
+        let mut n = Node::new(Config {
+            seed: 0,
+            ..cfg(1, 3)
+        });
+        assert_ne!(n.rng, 0);
+        n.reset_timer();
+        assert_ne!(n.rng, 0);
     }
 }
