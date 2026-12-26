@@ -66,7 +66,11 @@ fn every_body() -> Vec<Message> {
                     term: 3,
                     index: 7,
                     data: vec![0, 255, 7],
-                    conf: Some(Membership::default()),
+                    conf: Some(Membership {
+                        voters: set(&[1]),
+                        learners: set(&[]),
+                        new_voters: None,
+                    }),
                 },
             ],
             commit: 5,
@@ -141,7 +145,15 @@ fn wire_rejects_oversized_lengths_without_allocating() {
     append[n - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(Message::decode(&append), Err(DecodeError::Truncated));
 
-    let mut snap = msg(Body::Snapshot(Snapshot::default())).encode();
+    let mut snap = msg(Body::Snapshot(Snapshot {
+        membership: Membership {
+            voters: set(&[1]),
+            learners: set(&[]),
+            new_voters: None,
+        },
+        ..Snapshot::default()
+    }))
+    .encode();
     let n = snap.len();
     snap[n - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(Message::decode(&snap), Err(DecodeError::Truncated));
@@ -151,6 +163,118 @@ fn wire_rejects_oversized_lengths_without_allocating() {
     let n = resp.len();
     resp[n - 1] = 2;
     assert_eq!(Message::decode(&resp), Err(DecodeError::BadTag(2)));
+}
+
+#[test]
+fn wire_rejects_invalid_memberships() {
+    // Memberships no ConfChange sequence can produce are refused at decode
+    // time, in both the Snapshot and the Append-entry positions, instead of
+    // being installed as the configuration in effect.
+    let invalid = [
+        // Empty voter set: no majority exists under it.
+        Membership {
+            voters: set(&[]),
+            learners: set(&[]),
+            new_voters: None,
+        },
+        // Empty joint new set.
+        Membership {
+            voters: set(&[1]),
+            learners: set(&[]),
+            new_voters: Some(set(&[])),
+        },
+        // Learner duplicating an old-set voter.
+        Membership {
+            voters: set(&[1, 2]),
+            learners: set(&[2]),
+            new_voters: None,
+        },
+        // Learner duplicating a new-set voter.
+        Membership {
+            voters: set(&[1, 2]),
+            learners: set(&[3]),
+            new_voters: Some(set(&[2, 3])),
+        },
+        // Joint new set identical to the old set.
+        Membership {
+            voters: set(&[1, 2]),
+            learners: set(&[]),
+            new_voters: Some(set(&[1, 2])),
+        },
+    ];
+    for m in invalid {
+        let snap = msg(Body::Snapshot(Snapshot {
+            index: 10,
+            term: 2,
+            membership: m.clone(),
+            data: vec![],
+        }));
+        assert_eq!(
+            Message::decode(&snap.encode()),
+            Err(DecodeError::BadMembership),
+            "snapshot {m:?}"
+        );
+        let append = msg(Body::Append {
+            prev_index: 0,
+            prev_term: 0,
+            entries: vec![Entry {
+                term: 2,
+                index: 1,
+                data: vec![],
+                conf: Some(m.clone()),
+            }],
+            commit: 0,
+        });
+        assert_eq!(
+            Message::decode(&append.encode()),
+            Err(DecodeError::BadMembership),
+            "append {m:?}"
+        );
+    }
+
+    // Duplicate member ids within one set cannot be produced by encoding a
+    // Membership (the sets deduplicate), so craft the bytes by hand: a
+    // Snapshot whose voter set is [1, 1], learner set [9, 9], and joint
+    // new set [2, 2] respectively.
+    fn snapshot_bytes(voters: &[u64], learners: &[u64], new: Option<&[u64]>) -> Vec<u8> {
+        let mut w = vec![WIRE_VERSION];
+        for v in [1u64, 2, 3] {
+            w.extend_from_slice(&v.to_be_bytes());
+        }
+        w.push(6); // Snapshot tag
+        w.extend_from_slice(&10u64.to_be_bytes());
+        w.extend_from_slice(&2u64.to_be_bytes());
+        let put_set = |w: &mut Vec<u8>, ids: &[u64]| {
+            w.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+            for id in ids {
+                w.extend_from_slice(&id.to_be_bytes());
+            }
+        };
+        put_set(&mut w, voters);
+        put_set(&mut w, learners);
+        match new {
+            None => w.push(0),
+            Some(ids) => {
+                w.push(1);
+                put_set(&mut w, ids);
+            }
+        }
+        w.extend_from_slice(&0u32.to_be_bytes());
+        w
+    }
+    for bytes in [
+        snapshot_bytes(&[1, 1], &[], None),
+        snapshot_bytes(&[1], &[9, 9], None),
+        snapshot_bytes(&[1], &[], Some(&[2, 2])),
+    ] {
+        assert_eq!(
+            Message::decode(&bytes),
+            Err(DecodeError::BadMembership),
+            "{bytes:?}"
+        );
+    }
+    // The same shape without duplicates still decodes.
+    assert!(Message::decode(&snapshot_bytes(&[1], &[9], Some(&[2, 3]))).is_ok());
 }
 
 /// Drive a 3-node cluster with every message passed through the wire

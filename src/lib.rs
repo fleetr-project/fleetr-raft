@@ -111,6 +111,21 @@ impl Membership {
         self.new_voters.is_some()
     }
 
+    /// True if this membership could result from `ConfChange`s applied to a
+    /// valid starting membership: a non-empty voter set, learners disjoint
+    /// from both voter sets, and a joint new set that is non-empty and
+    /// differs from the old set. Wire decoding rejects memberships for
+    /// which this is false, so a malformed or hand-crafted message cannot
+    /// install an empty or self-overlapping configuration (an empty voter
+    /// set has no majority, so nothing could ever commit under it).
+    pub fn is_valid(&self) -> bool {
+        !self.voters.is_empty()
+            && self.learners.is_disjoint(&self.voters)
+            && self.new_voters.as_ref().is_none_or(|new| {
+                !new.is_empty() && *new != self.voters && self.learners.is_disjoint(new)
+            })
+    }
+
     pub fn contains(&self, id: NodeId) -> bool {
         self.voters.contains(&id)
             || self.learners.contains(&id)
@@ -131,8 +146,9 @@ impl Membership {
     /// The membership after `cc`, or `None` if `cc` does not apply (adding an
     /// existing member, promoting a non-learner, removing a non-member or
     /// the last voter, entering a joint configuration from a joint one or
-    /// with an empty/unchanged/learner-containing new set, finalizing a
-    /// non-joint configuration). While joint, only `AddLearner` (of a node in
+    /// with an empty/unchanged/learner-containing new set or from an empty
+    /// voter set, finalizing a non-joint configuration or one whose new
+    /// set is empty). While joint, only `AddLearner` (of a node in
     /// neither voter set) and `FinalizeJoint` apply: `Promote` and `Remove`
     /// would be ambiguous about which voter set they edit, so they are
     /// refused until the configuration is finalized.
@@ -150,6 +166,7 @@ impl Membership {
             }
             ConfChange::EnterJoint(new) => {
                 let ok = !m.is_joint()
+                    && !m.voters.is_empty()
                     && !new.is_empty()
                     && new != m.voters
                     && new.is_disjoint(&m.learners);
@@ -159,6 +176,8 @@ impl Membership {
                 ok
             }
             ConfChange::FinalizeJoint => match m.new_voters.take() {
+                // An empty new set would finalize to no voters at all.
+                Some(new) if new.is_empty() => false,
                 Some(new) => {
                     // EnterJoint keeps learners disjoint from the new set;
                     // a decoded membership might not, so restore the
@@ -1744,6 +1763,169 @@ mod tests {
         assert_eq!(
             done.apply(ConfChange::Promote(9)).unwrap().voters,
             voters(&[3, 4, 5, 9])
+        );
+    }
+
+    #[test]
+    fn guard_one_uncommitted_conf_change() {
+        // While the EnterJoint entry is uncommitted, no second change of any
+        // kind is proposed; the same holds while FinalizeJoint is
+        // uncommitted. Each refusal leaves the membership untouched.
+        let mut l = Node::new(cfg(1, 1));
+        while l.role() != Role::Leader {
+            l.step(Input::Tick);
+        }
+        let out = l.step(Input::ProposeConf(ConfChange::EnterJoint(voters(&[1, 2]))));
+        assert_eq!(out.proposed, Some(2));
+        assert_eq!(l.commit(), 1, "joint entry uncommitted");
+        for cc in [
+            ConfChange::FinalizeJoint,
+            ConfChange::AddLearner(3),
+            ConfChange::EnterJoint(voters(&[1])),
+            ConfChange::Remove(1),
+        ] {
+            let out = l.step(Input::ProposeConf(cc));
+            assert_eq!(out.proposed, None, "one uncommitted change at a time");
+            assert!(l.membership().is_joint());
+            assert_eq!(l.last_index(), 2, "refusal appends nothing");
+        }
+        ack(&mut l, 2, 2);
+        assert_eq!(l.commit(), 2);
+        let out = l.step(Input::ProposeConf(ConfChange::FinalizeJoint));
+        assert_eq!(out.proposed, Some(3));
+        assert_eq!(l.commit(), 2, "finalize entry uncommitted");
+        for cc in [
+            ConfChange::EnterJoint(voters(&[1])),
+            ConfChange::AddLearner(3),
+            ConfChange::Promote(3),
+        ] {
+            let out = l.step(Input::ProposeConf(cc));
+            assert_eq!(out.proposed, None, "one uncommitted change at a time");
+            assert_eq!(l.membership().voters, voters(&[1, 2]));
+            assert_eq!(l.last_index(), 3, "refusal appends nothing");
+        }
+        ack(&mut l, 2, 3);
+        assert_eq!(l.commit(), 3);
+        let out = l.step(Input::ProposeConf(ConfChange::AddLearner(3)));
+        assert_eq!(out.proposed, Some(4), "changes resume after commit");
+    }
+
+    #[test]
+    fn guard_no_entering_joint_from_joint() {
+        let m = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: voters(&[9]),
+            new_voters: None,
+        };
+        let joint = m
+            .apply(ConfChange::EnterJoint(voters(&[3, 4, 5])))
+            .expect("enter joint");
+        // Neither a different new set nor the same one re-enters.
+        assert_eq!(
+            joint.apply(ConfChange::EnterJoint(voters(&[4, 5, 6]))),
+            None
+        );
+        assert_eq!(
+            joint.apply(ConfChange::EnterJoint(voters(&[3, 4, 5]))),
+            None
+        );
+        assert_eq!(
+            joint.apply(ConfChange::EnterJoint(voters(&[1, 2, 3]))),
+            None
+        );
+        // After finalizing, entering joint again is fine.
+        let done = joint.apply(ConfChange::FinalizeJoint).expect("finalize");
+        assert!(done
+            .apply(ConfChange::EnterJoint(voters(&[5, 6])))
+            .expect("re-enter after finalize")
+            .is_joint());
+    }
+
+    #[test]
+    fn guard_empty_and_duplicate_sets_rejected() {
+        let m = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: voters(&[9]),
+            new_voters: None,
+        };
+        assert!(m.is_valid());
+        // Empty new set, unchanged set (a duplicate of the old set), and a
+        // new set duplicating a learner as a voter do not apply.
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[]))), None);
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[1, 2, 3]))), None);
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[9]))), None);
+        // Entering joint from an empty voter set does not apply.
+        let empty = Membership::default();
+        assert!(!empty.is_valid());
+        assert_eq!(empty.apply(ConfChange::EnterJoint(voters(&[1]))), None);
+        // Finalizing a joint configuration whose new set is empty would
+        // leave no voters; it is refused instead.
+        let hollow = Membership {
+            voters: voters(&[1]),
+            learners: BTreeSet::new(),
+            new_voters: Some(BTreeSet::new()),
+        };
+        assert!(!hollow.is_valid());
+        assert_eq!(hollow.apply(ConfChange::FinalizeJoint), None);
+        // is_valid names every overlap the wire decoder must reject.
+        for bad in [
+            Membership {
+                voters: voters(&[1]),
+                learners: voters(&[1]),
+                new_voters: None,
+            },
+            Membership {
+                voters: voters(&[1]),
+                learners: voters(&[2]),
+                new_voters: Some(voters(&[2, 3])),
+            },
+            Membership {
+                voters: voters(&[1, 2]),
+                learners: BTreeSet::new(),
+                new_voters: Some(voters(&[1, 2])),
+            },
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn guard_learner_changes_while_joint() {
+        let m = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: voters(&[9]),
+            new_voters: None,
+        };
+        let joint = m
+            .apply(ConfChange::EnterJoint(voters(&[3, 4, 5])))
+            .expect("enter joint");
+        // Promotion and removal are refused while joint, whichever set the
+        // target belongs to: learner, old-only voter, new-only voter, and
+        // the voter present in both sets.
+        assert_eq!(joint.apply(ConfChange::Promote(9)), None);
+        assert_eq!(joint.apply(ConfChange::Remove(9)), None);
+        assert_eq!(joint.apply(ConfChange::Remove(1)), None);
+        assert_eq!(joint.apply(ConfChange::Remove(4)), None);
+        assert_eq!(joint.apply(ConfChange::Remove(3)), None);
+        // Nobody already in the configuration can be re-added as a learner.
+        for id in [1, 3, 4, 9] {
+            assert_eq!(joint.apply(ConfChange::AddLearner(id)), None, "id {id}");
+        }
+        // A fresh learner joins, survives finalizing, and can then be
+        // promoted or removed as usual.
+        let joint = joint
+            .apply(ConfChange::AddLearner(6))
+            .expect("fresh learner while joint");
+        assert_eq!(joint.learners, voters(&[6, 9]));
+        let done = joint.apply(ConfChange::FinalizeJoint).expect("finalize");
+        assert_eq!(done.learners, voters(&[6, 9]));
+        assert_eq!(
+            done.apply(ConfChange::Promote(6)).unwrap().voters,
+            voters(&[3, 4, 5, 6])
+        );
+        assert_eq!(
+            done.apply(ConfChange::Remove(9)).unwrap().learners,
+            voters(&[6])
         );
     }
 
