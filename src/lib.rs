@@ -10,11 +10,11 @@
 //! Implemented: leader election with pre-vote, check-quorum (a leader that
 //! has not heard from a quorum within an election timeout steps down), log
 //! replication, snapshots with log compaction and InstallSnapshot, ReadIndex
-//! reads, learners, single-server membership change, and the joint
-//! (old + new voter set) membership representation. Joint quorum rules are
-//! not implemented yet (fleetr-project/fleetr-raft#17): while joint, quorums
-//! still count the old voter set only, so joint changes must not be proposed
-//! in a live cluster until that lands.
+//! reads, learners, and membership change: single-server changes and joint
+//! consensus, where entering a joint (old + new voter set) configuration and
+//! then finalizing it replaces the whole voter set. While joint, every
+//! quorum (election, commit, check-quorum, ReadIndex) requires a majority
+//! of both voter sets.
 //!
 //! # Host contract
 //! For every [`Output`], in this order:
@@ -74,8 +74,10 @@ pub struct Entry {
 /// unchanged and disjoint from both voter sets. The joint form is entered
 /// with [`ConfChange::EnterJoint`] and left with
 /// [`ConfChange::FinalizeJoint`], which makes the new set the voter set.
-/// Quorum rules while joint are fleetr-project/fleetr-raft#17; until then
-/// quorums count `voters` (the old set) only.
+/// While joint, every quorum requires a majority of both sets, so no
+/// decision is made by either set alone; a voter of either set may
+/// campaign, and a leader that is not in the new set keeps leading until
+/// the finalize entry commits, then steps down.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Membership {
     pub voters: BTreeSet<NodeId>,
@@ -479,13 +481,23 @@ impl Node {
         }
         self.entry(i).map(|e| e.term)
     }
+    /// True if this node is a voter of either set of a joint configuration:
+    /// old-set voters keep voting until the change finalizes, and new-set
+    /// voters vote from the moment the joint entry is in their log.
     fn is_voter(&self) -> bool {
         self.conf.voters.contains(&self.cfg.id)
+            || self
+                .conf
+                .new_voters
+                .as_ref()
+                .is_some_and(|v| v.contains(&self.cfg.id))
     }
-    /// True if `ids` holds a majority of the current voters.
+    /// True if `ids` holds a majority of the voters — of both voter sets
+    /// while joint, so elections, check-quorum and ReadIndex cannot be
+    /// decided by the old or the new set alone.
     fn has_quorum(&self, ids: &BTreeSet<NodeId>) -> bool {
-        let v = &self.conf.voters;
-        v.intersection(ids).count() > v.len() / 2
+        let majority = |v: &BTreeSet<NodeId>| v.intersection(ids).count() > v.len() / 2;
+        majority(&self.conf.voters) && self.conf.new_voters.as_ref().is_none_or(majority)
     }
     fn other_voters(&self) -> Vec<NodeId> {
         let id = self.cfg.id;
@@ -763,23 +775,33 @@ impl Node {
     }
 
     fn maybe_commit(&mut self) {
-        let id = self.cfg.id;
-        let mut m: Vec<Index> = self
-            .conf
-            .voters
-            .iter()
-            .map(|&v| match v == id {
-                true => self.last_index(),
-                false => self.matched.get(&v).copied().unwrap_or(0),
-            })
-            .collect();
-        m.sort_unstable_by(|a, b| b.cmp(a));
-        let n = m[m.len() / 2];
+        // The highest index a majority of `voters` holds: the median match
+        // index, counting this leader's whole log for itself.
+        let quorum_index = |voters: &BTreeSet<NodeId>| {
+            let mut m: Vec<Index> = voters
+                .iter()
+                .map(|&v| match v == self.cfg.id {
+                    true => self.last_index(),
+                    false => self.matched.get(&v).copied().unwrap_or(0),
+                })
+                .collect();
+            m.sort_unstable_by(|a, b| b.cmp(a));
+            m[m.len() / 2]
+        };
+        // While joint, an entry commits only once a majority of both sets
+        // holds it, so the commit index is the lower of the two medians.
+        let mut n = quorum_index(&self.conf.voters);
+        if let Some(new) = &self.conf.new_voters {
+            n = n.min(quorum_index(new));
+        }
         // Only entries of the current term commit by counting replicas (§5.4.2).
         if n > self.commit && self.term_at(n) == Some(self.term) {
             self.commit = n;
         }
-        // A leader removed from the voters steps down once the change commits.
+        // A leader removed from the voters steps down once the change
+        // commits. While joint it is still an old-set voter, so a leader
+        // missing from the new set steps down only when the finalize entry
+        // commits and leaves it in no voter set.
         if !self.is_voter() && self.conf_index <= self.commit {
             self.become_follower(self.term, None);
         }
@@ -1728,10 +1750,9 @@ mod tests {
     #[test]
     fn joint_change_proposes_and_replicates_to_new_voters() {
         // One old voter enters a joint configuration adding voter 2, then
-        // finalizes once 2 has acked the joint entry. Quorums still count
-        // the old set in this slice (fleetr-raft#17), so the joint entry
-        // commits on the leader alone; what is pinned here is the proposal
-        // path and that the new voter is tracked and sent the log.
+        // finalizes once 2 has acked the joint entry. The new set {1, 2}
+        // needs both members for a majority, so the joint entry does not
+        // commit on the leader alone.
         let mut l = Node::new(cfg(1, 1));
         while l.role() != Role::Leader {
             l.step(Input::Tick);
@@ -1743,6 +1764,8 @@ mod tests {
             out.messages.iter().any(|m| m.to == 2),
             "new voter receives the log while joint"
         );
+        assert_eq!(l.commit(), 1, "joint entry needs a new-set majority too");
+        ack(&mut l, 2, 2);
         assert_eq!(l.commit(), 2);
         let out = l.step(Input::ProposeConf(ConfChange::FinalizeJoint));
         assert_eq!(out.proposed, Some(3));
@@ -1750,6 +1773,161 @@ mod tests {
         assert!(!l.membership().is_joint());
         ack(&mut l, 2, 3);
         assert_eq!(l.commit(), 3);
+    }
+
+    /// Leader 1 of old voters {1, 2, 3}, joint with `new`, joint entry
+    /// committed. The no-op is index 1 and the joint entry index 2.
+    fn joint_leader(new: &[NodeId]) -> Node {
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        ack(&mut l, 2, 1);
+        let out = l.step(Input::ProposeConf(ConfChange::EnterJoint(voters(new))));
+        assert_eq!(out.proposed, Some(2));
+        for &v in new {
+            if v != 1 {
+                ack(&mut l, v, 2);
+            }
+        }
+        ack(&mut l, 2, 2);
+        assert_eq!(l.commit(), 2, "joint entry committed");
+        assert!(l.membership().is_joint());
+        l
+    }
+
+    #[test]
+    fn joint_commit_needs_majority_of_both_sets() {
+        // Old {1, 2, 3} -> new {3, 4, 5}: neither set's majority alone
+        // commits, in either direction.
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        ack(&mut l, 2, 1);
+        l.step(Input::ProposeConf(ConfChange::EnterJoint(voters(&[
+            3, 4, 5,
+        ]))));
+        ack(&mut l, 2, 2);
+        assert_eq!(l.commit(), 1, "old majority only (1, 2)");
+        ack(&mut l, 3, 2);
+        assert_eq!(l.commit(), 1, "old majority, one of three new voters");
+        ack(&mut l, 4, 2);
+        assert_eq!(l.commit(), 2, "majorities of both sets");
+
+        // A plain entry while joint is held to the same rule, including
+        // when the new set answers first.
+        l.step(Input::Propose(b"x".to_vec()));
+        ack(&mut l, 4, 3);
+        ack(&mut l, 5, 3);
+        assert_eq!(l.commit(), 2, "new majority only (4, 5)");
+        ack(&mut l, 2, 3);
+        assert_eq!(l.commit(), 3, "leader + 2 is an old majority too");
+    }
+
+    #[test]
+    fn joint_election_needs_majority_of_both_sets() {
+        // A node whose snapshot carries joint old {1, 2, 3} / new {4, 5, 6}.
+        // The sets are disjoint, so each direction can be isolated: an
+        // old-set candidate with only old votes and a new-set candidate
+        // with only new votes both stay unelected (election safety while
+        // joint), and either wins once both majorities vote for it.
+        let joint_node = |id: NodeId| {
+            let snap = Snapshot {
+                index: 1,
+                term: 1,
+                membership: Membership {
+                    voters: voters(&[1, 2, 3]),
+                    learners: BTreeSet::new(),
+                    new_voters: Some(voters(&[4, 5, 6])),
+                },
+                data: vec![],
+            };
+            Node::restore(cfg(id, 3), HardState::default(), Some(snap), vec![])
+        };
+
+        let mut n = joint_node(1);
+        while n.role() != Role::PreCandidate {
+            n.step(Input::Tick);
+        }
+        n.step(msg(2, 1, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::PreCandidate, "old majority only");
+        n.step(msg(4, 1, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::PreCandidate, "one of three new voters");
+        n.step(msg(5, 1, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::Candidate, "majorities of both sets");
+        n.step(msg(2, 1, 1, Body::VoteResp { granted: true }));
+        n.step(msg(4, 1, 1, Body::VoteResp { granted: true }));
+        assert_eq!(n.role(), Role::Candidate, "real votes need both too");
+        n.step(msg(6, 1, 1, Body::VoteResp { granted: true }));
+        assert_eq!(n.role(), Role::Leader);
+
+        // A new-set-only voter may campaign while joint, but the new set
+        // alone cannot elect it either.
+        let mut n = joint_node(4);
+        while n.role() != Role::PreCandidate {
+            n.step(Input::Tick);
+        }
+        n.step(msg(5, 4, 1, Body::PreVoteResp { granted: true }));
+        n.step(msg(6, 4, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::PreCandidate, "new majority only");
+        n.step(msg(1, 4, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::PreCandidate, "one of three old voters");
+        n.step(msg(2, 4, 1, Body::PreVoteResp { granted: true }));
+        assert_eq!(n.role(), Role::Candidate);
+    }
+
+    #[test]
+    fn joint_leader_removal_completes_and_steps_down() {
+        // Old {1, 2, 3} -> new {2, 3, 4}: leader 1 is not in the new set.
+        // It keeps leading while joint (it is still an old-set voter),
+        // finalizes, and steps down once the finalize entry commits on a
+        // new-set majority; afterwards it never campaigns again.
+        let mut l = joint_leader(&[2, 3, 4]);
+        assert_eq!(l.role(), Role::Leader, "old-set voter still leads");
+        let out = l.step(Input::ProposeConf(ConfChange::FinalizeJoint));
+        assert_eq!(out.proposed, Some(3));
+        ack(&mut l, 2, 3);
+        assert_eq!(l.commit(), 2, "one of three new voters");
+        assert_eq!(l.role(), Role::Leader);
+        ack(&mut l, 3, 3);
+        assert_eq!(l.commit(), 3, "new-set majority commits the finalize");
+        assert_eq!(l.role(), Role::Follower, "removed leader steps down");
+        assert_eq!(l.membership().voters, voters(&[2, 3, 4]));
+        for _ in 0..100 {
+            assert!(l.step(Input::Tick).messages.is_empty(), "not a voter");
+        }
+    }
+
+    #[test]
+    fn joint_check_quorum_and_read_index_need_both_sets() {
+        // Old {1, 2, 3} -> new {1, 4, 5}. Contact from the old set alone
+        // neither confirms leadership for a read nor keeps the leader in
+        // office under check-quorum.
+        let mut l = joint_leader(&[1, 4, 5]);
+        let out = l.step(Input::ReadIndex(7));
+        assert!(out.reads.is_empty());
+        let out = l.step(msg(2, 1, 1, Body::ReadProbeResp { seq: 1 }));
+        assert!(out.reads.is_empty(), "old majority only");
+        let out = l.step(msg(4, 1, 1, Body::ReadProbeResp { seq: 1 }));
+        assert_eq!(
+            out.reads,
+            vec![ReadState {
+                ctx: 7,
+                index: Some(2)
+            }],
+            "majorities of both sets confirm the read"
+        );
+
+        // Old-set contact alone is not a joint quorum, so check-quorum
+        // deposes the leader within a period or two (it may campaign
+        // again afterwards; it is a voter of both sets here).
+        let mut stepped_down = false;
+        for _ in 0..50 {
+            l.step(Input::Tick);
+            if l.role() != Role::Leader {
+                stepped_down = true;
+                break;
+            }
+            ack(&mut l, 2, 2);
+        }
+        assert!(stepped_down, "check-quorum steps the leader down");
     }
 
     #[test]
