@@ -13,8 +13,11 @@
 //! version 2 build.
 //! [`Message::decode`] never panics and never allocates more than the input
 //! length justifies: every count is checked against the bytes that remain.
-//! Decoding is not canonical: member id sets are rebuilt as sets, so duplicate
-//! or unsorted ids in the input are accepted and merged.
+//! Decoding is not canonical about ordering: unsorted member ids are
+//! accepted. Duplicate ids and memberships that violate the configuration
+//! invariants (see [`Membership::is_valid`]: empty voter or new-voter set,
+//! learners overlapping a voter set, a joint new set equal to the old set)
+//! are rejected with [`DecodeError::BadMembership`].
 
 use crate::{Body, Entry, Index, Membership, Message, NodeId, Snapshot, Term};
 use std::collections::BTreeSet;
@@ -35,6 +38,10 @@ pub enum DecodeError {
     BadTag(u8),
     /// Bytes remain after a complete message.
     TrailingBytes,
+    /// A membership violates the configuration invariants: a duplicate
+    /// member id, an empty voter or joint new-voter set, learners
+    /// overlapping a voter set, or a joint new set equal to the old set.
+    BadMembership,
 }
 
 impl fmt::Display for DecodeError {
@@ -44,6 +51,7 @@ impl fmt::Display for DecodeError {
             DecodeError::BadVersion(v) => write!(f, "unsupported raft wire version {v}"),
             DecodeError::BadTag(t) => write!(f, "unknown tag {t} in raft message"),
             DecodeError::TrailingBytes => write!(f, "trailing bytes after raft message"),
+            DecodeError::BadMembership => write!(f, "invalid membership in raft message"),
         }
     }
 }
@@ -309,7 +317,9 @@ impl Reader<'_> {
         let n = self.count(8)?;
         let mut s = BTreeSet::new();
         for _ in 0..n {
-            s.insert(self.u64()?);
+            if !s.insert(self.u64()?) {
+                return Err(DecodeError::BadMembership);
+            }
         }
         Ok(s)
     }
@@ -323,11 +333,16 @@ impl Reader<'_> {
         } else {
             None
         };
-        Ok(Membership {
+        let m = Membership {
             voters,
             learners,
             new_voters,
-        })
+        };
+        if m.is_valid() {
+            Ok(m)
+        } else {
+            Err(DecodeError::BadMembership)
+        }
     }
 
     fn entry(&mut self) -> Result<Entry, DecodeError> {
