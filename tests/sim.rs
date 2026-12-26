@@ -23,19 +23,22 @@
 //!
 //! The workload mixes proposals, log compaction, ReadIndex reads (also at
 //! stale leaders) and single-server membership changes over a pool of two more
-//! nodes than the initial voters.
+//! nodes than the initial voters. A separate seeded scenario
+//! (`joint_churn_holds_across_seeds`) drives joint-consensus changes:
+//! replacing all three voters with three different hosts mid-partition and
+//! shrinking/growing by more than one voter at a time.
 //!
 //! shortcut: the harness crashes a node only between handled inputs, so an
 //! [`Output`] is persisted atomically; torn writes are not modeled. Revisit
 //! with on-disk persistence.
 
 use fleetr_raft::{
-    ConfChange, Config, Entry, HardState, Index, Input, Message, Node, NodeId, Output, Role,
-    Snapshot, Term,
+    ConfChange, Config, Entry, HardState, Index, Input, Membership, Message, Node, NodeId, Output,
+    Role, Snapshot, Term,
 };
 use fleetr_sim as sim;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// Workload rates in permille per step (`COMPACT` per live node per step).
@@ -320,9 +323,15 @@ impl Cluster {
     /// `voters` initial voters plus two spare nodes that membership changes
     /// can add.
     fn new(voters: u64, seed: u64, faults: sim::Faults) -> Self {
+        Self::with_pool(voters, voters + 2, seed, faults)
+    }
+
+    /// `voters` initial voters (`1..=voters`) in a pool of `pool` hosts; the
+    /// rest start as non-members a membership change can bring in.
+    fn with_pool(voters: u64, pool: u64, seed: u64, faults: sim::Faults) -> Self {
         let chk = Rc::new(RefCell::new(Checker::default()));
         let initial: Vec<NodeId> = (1..=voters).collect();
-        let hosts = (0..voters as usize + 2)
+        let hosts = (0..pool as usize)
             .map(|idx| Host::start(idx, initial.clone(), seed, 0, Disk::default(), chk.clone()))
             .collect();
         Cluster {
@@ -493,6 +502,89 @@ impl Cluster {
         Ok(())
     }
 
+    /// Entries `id` has applied, per the checker.
+    fn applied(&self, id: NodeId) -> Vec<Entry> {
+        self.chk.borrow().applied[(id - 1) as usize].clone()
+    }
+
+    /// Membership of the latest committed conf entry, if any.
+    fn committed_membership(&self) -> Option<Membership> {
+        self.chk
+            .borrow()
+            .committed
+            .iter()
+            .rev()
+            .find_map(|e| e.conf.clone())
+    }
+
+    /// True once a conf entry satisfying `pred` has committed at an index
+    /// past `after` (a committed length captured before the change was
+    /// proposed, so an identical earlier change cannot satisfy this) and
+    /// at least one later entry has committed after it, so the
+    /// configuration is not merely the last thing the old quorum managed
+    /// to commit.
+    fn committed_conf_then_more(&self, after: usize, pred: impl Fn(&Membership) -> bool) -> bool {
+        let c = self.chk.borrow();
+        c.committed
+            .iter()
+            .enumerate()
+            .skip(after)
+            .rposition(|(_, e)| e.conf.as_ref().is_some_and(&pred))
+            .is_some_and(|i| after + i + 1 < c.committed.len())
+    }
+
+    /// Step until `done`, re-running `act` (propose data, retry a conf
+    /// change at whoever currently leads) every 25 steps. A conf proposal
+    /// can be refused (uncommitted change pending, leader has not committed
+    /// in its term, leader deposed) or lost with its leader, so scripted
+    /// scenarios retry instead of assuming one proposal lands.
+    fn drive_until(
+        &mut self,
+        max_steps: u64,
+        what: &str,
+        mut act: impl FnMut(&mut Self) -> Result<(), String>,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<(), String> {
+        for step in 0..max_steps {
+            if done(self) {
+                return Ok(());
+            }
+            if step % 25 == 0 {
+                act(self)?;
+            }
+            self.step()?;
+        }
+        match done(self) {
+            true => Ok(()),
+            false => Err(format!(
+                "liveness: {what} not reached in {max_steps} steps \
+                 (committed={}, applied={:?}, leader={:?}, membership={:?})",
+                self.committed().len(),
+                (1..=self.sim.nodes().len() as NodeId)
+                    .map(|id| self.applied(id).len())
+                    .collect::<Vec<_>>(),
+                self.leader(),
+                self.committed_membership(),
+            )),
+        }
+    }
+
+    /// Propose `cc` at the current leader, if there is one.
+    fn propose_conf(&mut self, cc: ConfChange) -> Result<(), String> {
+        match self.leader() {
+            Some(l) => self.command(l, Cmd::Conf(cc)),
+            None => Ok(()),
+        }
+    }
+
+    /// Propose one data entry at the current leader, if there is one.
+    fn propose_at_leader(&mut self) -> Result<(), String> {
+        match self.leader() {
+            Some(l) => self.propose(l),
+            None => Ok(()),
+        }
+    }
+
     /// Heal every fault, then require the cluster to commit one more entry and
     /// every current member to apply exactly the entries ever applied anywhere.
     fn converge(&mut self, max_steps: u64) -> Result<(), String> {
@@ -572,6 +664,193 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
     );
     assert!(t.reads_served > n * 10, "too few reads: {t:?}");
     assert!(t.conf_changes > n, "too few membership changes: {t:?}");
+}
+
+/// One joint-consensus churn scenario on a pool of 6 hosts, under message
+/// drop/duplicate/reorder and crash/restart (partitions are scripted, so
+/// the harness' random partition/heal is off):
+///
+/// 1. Replace voters {1,2,3} with {4,5,6}: enter the joint configuration
+///    while {5,6} are partitioned away, so only a minority of the new set
+///    is reachable and the joint entry must not commit; heal and require
+///    it to commit with data after it.
+/// 2. Finalize mid-partition, with one old and one new voter cut off but a
+///    majority of both sets reachable: the finalize must commit there and
+///    the cut-off pair must lag the committed log.
+/// 3. Shrink {4,5,6} to {4} and grow back to {4,5,6}, each by more than
+///    one voter in a single joint change.
+///
+/// Election safety and committed-entry durability are asserted by the
+/// checker throughout; this also asserts the committed prefix never
+/// changes across a change and that every phase's membership is the one
+/// that committed.
+fn run_churn_seed(seed: u64) -> Result<Stats, String> {
+    let faults = sim::Faults {
+        restart: 250,
+        max_down: 1,
+        partition: 0,
+        heal: 0,
+        ..sim::Faults::CHAOS
+    };
+    let mut c = Cluster::with_pool(3, 6, seed, faults);
+    c.workload = false;
+    let voters = |ids: &[NodeId]| ids.iter().copied().collect::<BTreeSet<_>>();
+    // Enter `new` jointly, then finalize, requiring each step to commit
+    // with a data entry after it.
+    fn joint_replace(c: &mut Cluster, new: BTreeSet<NodeId>) -> Result<(), String> {
+        let base = c.committed().len();
+        let joint = new.clone();
+        c.drive_until(
+            3000,
+            "joint entry committed",
+            |c| {
+                c.propose_conf(ConfChange::EnterJoint(new.clone()))?;
+                c.propose_at_leader()
+            },
+            |c| {
+                c.committed_conf_then_more(base, |m| {
+                    m.is_joint() && m.new_voters.as_ref() == Some(&joint)
+                })
+            },
+        )?;
+        let base = c.committed().len();
+        let done = new.clone();
+        c.drive_until(
+            3000,
+            "finalize committed",
+            |c| {
+                c.propose_conf(ConfChange::FinalizeJoint)?;
+                c.propose_at_leader()
+            },
+            |c| c.committed_conf_then_more(base, |m| !m.is_joint() && m.voters == done),
+        )
+    }
+
+    // Commit some data under the initial voters first.
+    c.drive_until(
+        1000,
+        "initial entries committed",
+        |c| c.propose_at_leader(),
+        |c| c.committed().len() >= 6,
+    )?;
+    let before = c.committed();
+
+    // Phase 1: enter joint {1,2,3}+{4,5,6} with {5,6} partitioned away.
+    // A majority of the old set and node 4 can hold the joint entry, but
+    // that is a minority of the new set, so nothing may commit past it.
+    c.sim.partition(&[4, 5]); // harness indices of nodes 5 and 6
+    for step in 0..200 {
+        if step % 25 == 0 {
+            c.propose_conf(ConfChange::EnterJoint(voters(&[4, 5, 6])))?;
+            c.propose_at_leader()?;
+        }
+        c.step()?;
+    }
+    if !c.live().any(|n| n.membership().is_joint()) {
+        return Err("vacuous: joint entry never reached a live node's log".into());
+    }
+    if c.committed_membership().is_some_and(|m| m.is_joint()) {
+        return Err("joint entry committed without a majority of the new set".into());
+    }
+    if c.committed() != before {
+        return Err("entries committed past an uncommittable joint entry".into());
+    }
+    c.sim.heal();
+    c.drive_until(
+        3000,
+        "joint entry committed after heal",
+        |c| {
+            c.propose_conf(ConfChange::EnterJoint(voters(&[4, 5, 6])))?;
+            c.propose_at_leader()
+        },
+        |c| {
+            c.committed_conf_then_more(before.len(), |m| {
+                m.is_joint() && m.new_voters.as_ref() == Some(&voters(&[4, 5, 6]))
+            })
+        },
+    )?;
+    if !c.committed().starts_with(&before) {
+        return Err("committed prefix lost across joint entry".into());
+    }
+
+    // Phase 2: finalize with one old and one new voter (neither the
+    // leader) partitioned away; a majority of both sets stays reachable.
+    let leader = c.leader().ok_or("no leader while joint")?;
+    let cut_old = [1, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    let cut_new = [4, 5, 6].into_iter().find(|&id| id != leader).unwrap();
+    let base = c.committed().len();
+    c.sim
+        .partition(&[(cut_old - 1) as usize, (cut_new - 1) as usize]);
+    c.drive_until(
+        3000,
+        "finalize committed mid-partition",
+        |c| {
+            c.propose_conf(ConfChange::FinalizeJoint)?;
+            c.propose_at_leader()
+        },
+        |c| c.committed_conf_then_more(base, |m| !m.is_joint() && m.voters == voters(&[4, 5, 6])),
+    )?;
+    for cut in [cut_old, cut_new] {
+        if c.applied(cut).len() >= c.committed().len() {
+            return Err(format!(
+                "vacuous: partitioned node {cut} applied the whole committed log"
+            ));
+        }
+    }
+    c.sim.heal();
+    if !c.committed().starts_with(&before) {
+        return Err("committed prefix lost across finalize".into());
+    }
+
+    // Phase 3: shrink by two voters, then grow by two, in single joint
+    // changes each.
+    joint_replace(&mut c, voters(&[4]))?;
+    joint_replace(&mut c, voters(&[4, 5, 6]))?;
+
+    // Every current member applies exactly what was ever committed.
+    c.drive_until(
+        3000,
+        "all members caught up",
+        |c| c.propose_at_leader(),
+        |c| [4, 5, 6].iter().all(|&id| c.applied(id) == c.committed()),
+    )?;
+    if !c.committed().starts_with(&before) {
+        return Err("committed prefix lost across shrink/grow".into());
+    }
+    let m = c.committed_membership().ok_or("no committed membership")?;
+    if m.is_joint() || m.voters != voters(&[4, 5, 6]) {
+        return Err(format!("final membership is {m:?}, want voters {{4,5,6}}"));
+    }
+    let mut stats = c.stats();
+    stats.committed = c.committed().len();
+    // Three joint replaces (enter + finalize each) must have committed.
+    if stats.conf_changes < 6 {
+        return Err(format!("too few committed conf changes: {stats:?}"));
+    }
+    Ok(stats)
+}
+
+#[test]
+fn joint_churn_holds_across_seeds() {
+    const SEEDS: u64 = 300;
+    let mut t = Stats::default();
+    for seed in 0..SEEDS {
+        match run_churn_seed(seed) {
+            Ok(s) => {
+                t.committed += s.committed;
+                t.conf_changes += s.conf_changes;
+            }
+            Err(e) => panic!("seed {seed}: {e}"),
+        }
+    }
+    assert!(
+        t.committed > SEEDS as usize * 10,
+        "too little progress: {t:?}"
+    );
+    assert!(
+        t.conf_changes >= SEEDS as usize * 6,
+        "churn not exercised: {t:?}"
+    );
 }
 
 #[test]
