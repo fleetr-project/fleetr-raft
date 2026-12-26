@@ -10,7 +10,11 @@
 //! Implemented: leader election with pre-vote, check-quorum (a leader that
 //! has not heard from a quorum within an election timeout steps down), log
 //! replication, snapshots with log compaction and InstallSnapshot, ReadIndex
-//! reads, learners, and single-server membership change.
+//! reads, learners, single-server membership change, and the joint
+//! (old + new voter set) membership representation. Joint quorum rules are
+//! not implemented yet (fleetr-project/fleetr-raft#17): while joint, quorums
+//! still count the old voter set only, so joint changes must not be proposed
+//! in a live cluster until that lands.
 //!
 //! # Host contract
 //! For every [`Output`], in this order:
@@ -64,37 +68,105 @@ pub struct Entry {
 
 /// Cluster membership. Only voters count towards quorums; learners only
 /// receive the log.
+///
+/// In a joint configuration (`new_voters` is `Some`), `voters` is the old
+/// voter set and `new_voters` is the set being moved to; learners are
+/// unchanged and disjoint from both voter sets. The joint form is entered
+/// with [`ConfChange::EnterJoint`] and left with
+/// [`ConfChange::FinalizeJoint`], which makes the new set the voter set.
+/// Quorum rules while joint are fleetr-project/fleetr-raft#17; until then
+/// quorums count `voters` (the old set) only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Membership {
     pub voters: BTreeSet<NodeId>,
     pub learners: BTreeSet<NodeId>,
+    /// The new voter set of a joint configuration, or `None` for a plain
+    /// (single) configuration.
+    pub new_voters: Option<BTreeSet<NodeId>>,
 }
 
-/// A single-server membership change. New members join as learners and are
-/// promoted once they have caught up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A membership change. Single-server changes move one member at a time: new
+/// members join as learners and are promoted once they have caught up. A
+/// joint change replaces the whole voter set in two steps: enter the joint
+/// configuration, then finalize it once it has committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfChange {
     AddLearner(NodeId),
     Promote(NodeId),
     Remove(NodeId),
+    /// Enter a joint configuration whose new voter set is the given set.
+    /// The set must be non-empty, differ from the current voters, and not
+    /// contain learners (promote them first, or add them as learners of the
+    /// new configuration after finalizing).
+    EnterJoint(BTreeSet<NodeId>),
+    /// Leave a joint configuration, keeping only the new voter set.
+    FinalizeJoint,
 }
 
 impl Membership {
+    /// True in a joint configuration (old and new voter sets both present).
+    pub fn is_joint(&self) -> bool {
+        self.new_voters.is_some()
+    }
+
     pub fn contains(&self, id: NodeId) -> bool {
-        self.voters.contains(&id) || self.learners.contains(&id)
+        self.voters.contains(&id)
+            || self.learners.contains(&id)
+            || self.new_voters.as_ref().is_some_and(|v| v.contains(&id))
+    }
+
+    /// Every voter of either set, deduplicated. Replication and peer
+    /// tracking cover this union so new voters receive the log while joint;
+    /// quorum counting is separate (see the type-level note).
+    pub fn all_voters(&self) -> BTreeSet<NodeId> {
+        let mut v = self.voters.clone();
+        if let Some(new) = &self.new_voters {
+            v.extend(new);
+        }
+        v
     }
 
     /// The membership after `cc`, or `None` if `cc` does not apply (adding an
-    /// existing member, promoting a non-learner, removing a non-member or the
-    /// last voter).
+    /// existing member, promoting a non-learner, removing a non-member or
+    /// the last voter, entering a joint configuration from a joint one or
+    /// with an empty/unchanged/learner-containing new set, finalizing a
+    /// non-joint configuration). While joint, only `AddLearner` (of a node in
+    /// neither voter set) and `FinalizeJoint` apply: `Promote` and `Remove`
+    /// would be ambiguous about which voter set they edit, so they are
+    /// refused until the configuration is finalized.
     pub fn apply(&self, cc: ConfChange) -> Option<Membership> {
         let mut m = self.clone();
         let ok = match cc {
-            ConfChange::AddLearner(id) => !m.voters.contains(&id) && m.learners.insert(id),
-            ConfChange::Promote(id) => m.learners.remove(&id) && m.voters.insert(id),
-            ConfChange::Remove(id) => {
-                (m.voters.remove(&id) || m.learners.remove(&id)) && !m.voters.is_empty()
+            ConfChange::AddLearner(id) => !m.contains(id) && m.learners.insert(id),
+            ConfChange::Promote(id) => {
+                !m.is_joint() && m.learners.remove(&id) && m.voters.insert(id)
             }
+            ConfChange::Remove(id) => {
+                !m.is_joint()
+                    && (m.voters.remove(&id) || m.learners.remove(&id))
+                    && !m.voters.is_empty()
+            }
+            ConfChange::EnterJoint(new) => {
+                let ok = !m.is_joint()
+                    && !new.is_empty()
+                    && new != m.voters
+                    && new.is_disjoint(&m.learners);
+                if ok {
+                    m.new_voters = Some(new);
+                }
+                ok
+            }
+            ConfChange::FinalizeJoint => match m.new_voters.take() {
+                Some(new) => {
+                    // EnterJoint keeps learners disjoint from the new set;
+                    // a decoded membership might not, so restore the
+                    // invariant instead of carrying a voter-learner.
+                    m.learners.retain(|id| !new.contains(id));
+                    m.voters = new;
+                    true
+                }
+                None => false,
+            },
         };
         ok.then_some(m)
     }
@@ -287,6 +359,7 @@ impl Node {
             membership: Membership {
                 voters: cfg.voters.iter().copied().collect(),
                 learners: BTreeSet::new(),
+                new_voters: None,
             },
             ..Snapshot::default()
         });
@@ -417,9 +490,8 @@ impl Node {
     fn other_voters(&self) -> Vec<NodeId> {
         let id = self.cfg.id;
         self.conf
-            .voters
-            .iter()
-            .copied()
+            .all_voters()
+            .into_iter()
             .filter(|&p| p != id)
             .collect()
     }
@@ -559,7 +631,11 @@ impl Node {
         let conf = &self.conf;
         self.next.retain(|p, _| conf.contains(*p));
         self.matched.retain(|p, _| conf.contains(*p));
-        for &p in conf.voters.iter().chain(&conf.learners) {
+        for p in conf
+            .all_voters()
+            .into_iter()
+            .chain(conf.learners.iter().copied())
+        {
             if p != id && !self.next.contains_key(&p) {
                 self.next.insert(p, next);
                 self.matched.insert(p, 0);
@@ -1435,6 +1511,7 @@ mod tests {
             membership: Membership {
                 voters: voters(&[1, 2, 3]),
                 learners: BTreeSet::new(),
+                new_voters: None,
             },
             data: vec![],
         };
@@ -1494,6 +1571,7 @@ mod tests {
             membership: Membership {
                 voters: voters(&[1, 2, 3]),
                 learners: voters(&[4, 5]),
+                new_voters: None,
             },
             data: vec![],
         };
@@ -1591,6 +1669,7 @@ mod tests {
         let m = Membership {
             voters: voters(&[1]),
             learners: voters(&[2]),
+            new_voters: None,
         };
         assert_eq!(m.apply(ConfChange::AddLearner(1)), None);
         assert_eq!(m.apply(ConfChange::AddLearner(2)), None);
@@ -1598,6 +1677,79 @@ mod tests {
         assert_eq!(m.apply(ConfChange::Remove(3)), None);
         assert_eq!(m.apply(ConfChange::Remove(1)), None, "last voter");
         assert_eq!(m.apply(ConfChange::Remove(2)).unwrap().learners.len(), 0);
+    }
+
+    #[test]
+    fn membership_joint_enter_and_finalize() {
+        let m = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: voters(&[9]),
+            new_voters: None,
+        };
+        assert!(!m.is_joint());
+        assert_eq!(m.apply(ConfChange::FinalizeJoint), None, "not joint");
+        // Empty, unchanged, and learner-containing new sets do not apply.
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[]))), None);
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[1, 2, 3]))), None);
+        assert_eq!(m.apply(ConfChange::EnterJoint(voters(&[3, 9]))), None);
+
+        let joint = m
+            .apply(ConfChange::EnterJoint(voters(&[3, 4, 5])))
+            .expect("enter joint");
+        assert!(joint.is_joint());
+        assert_eq!(joint.voters, voters(&[1, 2, 3]), "old set kept");
+        assert_eq!(joint.new_voters, Some(voters(&[3, 4, 5])));
+        assert_eq!(joint.learners, voters(&[9]), "learners unchanged");
+        assert_eq!(joint.all_voters(), voters(&[1, 2, 3, 4, 5]));
+        assert!(joint.contains(4) && joint.contains(9) && !joint.contains(6));
+
+        // While joint: no re-entering, no ambiguous single-server edits, and
+        // a new-set voter cannot be re-added as a learner.
+        assert_eq!(joint.apply(ConfChange::EnterJoint(voters(&[1]))), None);
+        assert_eq!(joint.apply(ConfChange::Promote(9)), None);
+        assert_eq!(joint.apply(ConfChange::Remove(1)), None);
+        assert_eq!(joint.apply(ConfChange::AddLearner(4)), None);
+        let joint = joint
+            .apply(ConfChange::AddLearner(6))
+            .expect("learner of neither set");
+        assert_eq!(joint.learners, voters(&[6, 9]));
+
+        let done = joint.apply(ConfChange::FinalizeJoint).expect("finalize");
+        assert!(!done.is_joint());
+        assert_eq!(done.voters, voters(&[3, 4, 5]));
+        assert_eq!(done.learners, voters(&[6, 9]));
+        // Single-server changes work again after finalizing.
+        assert_eq!(
+            done.apply(ConfChange::Promote(9)).unwrap().voters,
+            voters(&[3, 4, 5, 9])
+        );
+    }
+
+    #[test]
+    fn joint_change_proposes_and_replicates_to_new_voters() {
+        // One old voter enters a joint configuration adding voter 2, then
+        // finalizes once 2 has acked the joint entry. Quorums still count
+        // the old set in this slice (fleetr-raft#17), so the joint entry
+        // commits on the leader alone; what is pinned here is the proposal
+        // path and that the new voter is tracked and sent the log.
+        let mut l = Node::new(cfg(1, 1));
+        while l.role() != Role::Leader {
+            l.step(Input::Tick);
+        }
+        let out = l.step(Input::ProposeConf(ConfChange::EnterJoint(voters(&[1, 2]))));
+        assert_eq!(out.proposed, Some(2));
+        assert!(l.membership().is_joint());
+        assert!(
+            out.messages.iter().any(|m| m.to == 2),
+            "new voter receives the log while joint"
+        );
+        assert_eq!(l.commit(), 2);
+        let out = l.step(Input::ProposeConf(ConfChange::FinalizeJoint));
+        assert_eq!(out.proposed, Some(3));
+        assert_eq!(l.membership().voters, voters(&[1, 2]));
+        assert!(!l.membership().is_joint());
+        ack(&mut l, 2, 3);
+        assert_eq!(l.commit(), 3);
     }
 
     #[test]

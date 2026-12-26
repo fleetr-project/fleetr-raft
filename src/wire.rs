@@ -2,6 +2,15 @@
 //!
 //! Layout: a version byte, then `from`, `to`, `term` and a body tag, all
 //! big-endian. Variable-length parts carry a `u32` length or count prefix.
+//!
+//! Version 2 adds the joint voter set to the membership encoding (a flag
+//! byte after the learners, then the new voter set when the flag is 1).
+//! Encoding always writes version 2. Decoding accepts version 1 as well,
+//! reading its memberships as non-joint, so a node can be upgraded before
+//! its peers; a version 1 peer rejects version 2 messages with
+//! [`DecodeError::BadVersion`] instead of misreading them. Joint
+//! configurations must therefore only be proposed once every voter runs a
+//! version 2 build.
 //! [`Message::decode`] never panics and never allocates more than the input
 //! length justifies: every count is checked against the bytes that remain.
 //! Decoding is not canonical: member id sets are rebuilt as sets, so duplicate
@@ -11,8 +20,9 @@ use crate::{Body, Entry, Index, Membership, Message, NodeId, Snapshot, Term};
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// Current wire format version, the first byte of every message.
-pub const VERSION: u8 = 1;
+/// Current wire format version, the first byte of every message. Messages
+/// are encoded at this version; [`Message::decode`] also accepts version 1.
+pub const VERSION: u8 = 2;
 
 /// Why [`Message::decode`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,11 +135,12 @@ impl Message {
     /// Decode a message produced by [`Message::encode`]. Malformed input of
     /// any kind returns an error; this function does not panic.
     pub fn decode(bytes: &[u8]) -> Result<Message, DecodeError> {
-        let mut r = Reader(bytes);
+        let mut r = Reader { bytes, version: 0 };
         let v = r.u8()?;
-        if v != VERSION {
+        if v != 1 && v != VERSION {
             return Err(DecodeError::BadVersion(v));
         }
+        r.version = v;
         let from = r.u64()?;
         let to = r.u64()?;
         let term = r.u64()?;
@@ -174,7 +185,7 @@ impl Message {
             READ_PROBE_RESP => Body::ReadProbeResp { seq: r.u64()? },
             t => return Err(DecodeError::BadTag(t)),
         };
-        if !r.0.is_empty() {
+        if !r.bytes.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
         Ok(Message {
@@ -214,6 +225,13 @@ fn put_set(w: &mut Vec<u8>, s: &BTreeSet<NodeId>) {
 fn put_membership(w: &mut Vec<u8>, m: &Membership) {
     put_set(w, &m.voters);
     put_set(w, &m.learners);
+    match &m.new_voters {
+        None => w.push(0),
+        Some(new) => {
+            w.push(1);
+            put_set(w, new);
+        }
+    }
 }
 
 fn put_entry(w: &mut Vec<u8>, e: &Entry) {
@@ -229,15 +247,19 @@ fn put_entry(w: &mut Vec<u8>, e: &Entry) {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a> {
+    bytes: &'a [u8],
+    /// Wire version of the message being decoded (1 or [`VERSION`]).
+    version: u8,
+}
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
-        if self.0.len() < n {
+        if self.bytes.len() < n {
             return Err(DecodeError::Truncated);
         }
-        let (head, tail) = self.0.split_at(n);
-        self.0 = tail;
+        let (head, tail) = self.bytes.split_at(n);
+        self.bytes = tail;
         Ok(head)
     }
 
@@ -270,7 +292,9 @@ impl Reader<'_> {
     /// allocated.
     fn count(&mut self, min: usize) -> Result<usize, DecodeError> {
         let n = self.u32()? as usize;
-        if n.checked_mul(min).is_none_or(|need| need > self.0.len()) {
+        if n.checked_mul(min)
+            .is_none_or(|need| need > self.bytes.len())
+        {
             return Err(DecodeError::Truncated);
         }
         Ok(n)
@@ -291,9 +315,18 @@ impl Reader<'_> {
     }
 
     fn membership(&mut self) -> Result<Membership, DecodeError> {
+        let voters = self.set()?;
+        let learners = self.set()?;
+        // Version 1 memberships end here and are never joint.
+        let new_voters = if self.version >= 2 && self.flag()? {
+            Some(self.set()?)
+        } else {
+            None
+        };
         Ok(Membership {
-            voters: self.set()?,
-            learners: self.set()?,
+            voters,
+            learners,
+            new_voters,
         })
     }
 

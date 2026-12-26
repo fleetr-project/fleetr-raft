@@ -20,9 +20,12 @@ fn msg(body: Body) -> Message {
 }
 
 fn every_body() -> Vec<Message> {
+    // Joint, so the round trip covers the new voter set in both the
+    // Append-entry and Snapshot membership encodings.
     let conf = Membership {
         voters: set(&[1, 2, 3]),
         learners: set(&[9, u64::MAX]),
+        new_voters: Some(set(&[3, 4])),
     };
     vec![
         msg(Body::PreVote {
@@ -351,6 +354,7 @@ fn wire_layout_is_stable() {
                 conf: Some(Membership {
                     voters: set(&[1, 2]),
                     learners: set(&[9]),
+                    new_voters: Some(set(&[2, 3])),
                 }),
             }],
             commit: 8,
@@ -366,24 +370,48 @@ fn wire_layout_is_stable() {
             membership: Membership {
                 voters: set(&[1]),
                 learners: set(&[]),
+                new_voters: None,
             },
             data: vec![0xAA, 0xBB],
         }),
     );
-    const HEAD: &str = "01 0000000000000001 0000000000000002 0000000000000003";
+    const HEAD: &str = "02 0000000000000001 0000000000000002 0000000000000003";
+    // Membership ends voters, learners, joint flag, and the new voter set
+    // when joint.
     let append_hex = format!(
         "{HEAD} 04 0000000000000004 0000000000000005 0000000000000008 00000001 \
          0000000000000006 0000000000000007 00000002 6162 01 \
-         00000002 0000000000000001 0000000000000002 00000001 0000000000000009"
+         00000002 0000000000000001 0000000000000002 00000001 0000000000000009 \
+         01 00000002 0000000000000002 0000000000000003"
     );
     let snapshot_hex = format!(
         "{HEAD} 06 000000000000000a 0000000000000002 \
-         00000001 0000000000000001 00000000 00000002 aabb"
+         00000001 0000000000000001 00000000 00 00000002 aabb"
     );
     assert_eq!(append.encode(), hex(&append_hex));
-    assert_eq!(Message::decode(&hex(&append_hex)), Ok(append));
+    assert_eq!(Message::decode(&hex(&append_hex)), Ok(append.clone()));
     assert_eq!(snapshot.encode(), hex(&snapshot_hex));
-    assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot));
+    assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot.clone()));
+
+    // Version 1 (pre-joint) messages still decode, with memberships read as
+    // non-joint: these are the exact bytes the previous build produced for
+    // the snapshot above and for an Append carrying a plain membership.
+    const HEAD_V1: &str = "01 0000000000000001 0000000000000002 0000000000000003";
+    let snapshot_v1 = format!(
+        "{HEAD_V1} 06 000000000000000a 0000000000000002 \
+         00000001 0000000000000001 00000000 00000002 aabb"
+    );
+    assert_eq!(Message::decode(&hex(&snapshot_v1)), Ok(snapshot));
+    let append_v1 = format!(
+        "{HEAD_V1} 04 0000000000000004 0000000000000005 0000000000000008 00000001 \
+         0000000000000006 0000000000000007 00000002 6162 01 \
+         00000002 0000000000000001 0000000000000002 00000001 0000000000000009"
+    );
+    let mut plain = append.clone();
+    if let Body::Append { entries, .. } = &mut plain.body {
+        entries[0].conf.as_mut().unwrap().new_voters = None;
+    }
+    assert_eq!(Message::decode(&hex(&append_v1)), Ok(plain));
 
     // Fixed-width bodies, with distinct field values so a swap shows.
     let fixed = [
@@ -423,7 +451,7 @@ fn wire_layout_is_stable() {
     // Tag byte of every body, at offset 25 (version + three u64).
     let tags: Vec<u8> = every_body().iter().map(|m| m.encode()[25]).collect();
     assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8]);
-    assert_eq!(WIRE_VERSION, 1);
+    assert_eq!(WIRE_VERSION, 2);
 }
 
 fn msg_at(from: NodeId, to: NodeId, term: u64, body: Body) -> Message {
