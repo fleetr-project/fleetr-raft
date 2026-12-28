@@ -473,3 +473,125 @@ fn demote_conf_change_moves_voter_to_learner() {
     assert_eq!(HealAction::Demote(3).conf_change(), ConfChange::Demote(3));
     assert_eq!(HealAction::Promote(3).conf_change(), ConfChange::Promote(3));
 }
+
+#[test]
+fn reemit_never_demotes_a_member_who_became_leader() {
+    // Rule (5) on the re-emit path: Demote(3) is emitted, the host never
+    // applies it, and leadership moves to 3 before the cooldown ends.
+    // The re-emit must be withheld while 3 leads, the healing slot must
+    // stay held (rule 2), and the demotion is re-emitted once 3 stops
+    // leading.
+    let mut monitor = HealthMonitor::new(config());
+    for now in 0..2 {
+        assert_eq!(monitor.observe(&three_voters(now, failing(3, 90))), None);
+    }
+    assert_eq!(
+        monitor.observe(&three_voters(2, failing(3, 90))),
+        Some(HealAction::Demote(3))
+    );
+    let led_by_three = |now| {
+        obs(
+            now,
+            3,
+            100,
+            membership(&[1, 2, 3], &[]),
+            vec![healthy(1, 100), healthy(2, 100), failing(3, 90)],
+        )
+    };
+    // t=7 is the re-emit tick; 3 is leader now, so nothing is emitted.
+    for now in 3..9 {
+        assert_eq!(monitor.observe(&led_by_three(now)), None, "now {now}");
+    }
+    assert_eq!(monitor.healing(), Some(3));
+    // Leadership back to 1: the withheld demotion is re-emitted at once.
+    assert_eq!(
+        monitor.observe(&three_voters(9, failing(3, 90))),
+        Some(HealAction::Demote(3))
+    );
+}
+
+#[test]
+fn reemit_never_demotes_below_min_voters_after_a_removal() {
+    // Rule (1), first half, on the re-emit path: Demote(3) is emitted
+    // from {1, 2, 3} with min_voters = 2, the host never applies it,
+    // and voter 2 is removed meanwhile. Re-emitting would leave {1},
+    // below min_voters, so it is withheld until the voter set grows.
+    let mut monitor = HealthMonitor::new(config());
+    for now in 0..2 {
+        assert_eq!(monitor.observe(&three_voters(now, failing(3, 90))), None);
+    }
+    assert_eq!(
+        monitor.observe(&three_voters(2, failing(3, 90))),
+        Some(HealAction::Demote(3))
+    );
+    let shrunk = |now| {
+        obs(
+            now,
+            1,
+            100,
+            membership(&[1, 3], &[]),
+            vec![healthy(1, 100), failing(3, 90)],
+        )
+    };
+    for now in 3..9 {
+        assert_eq!(monitor.observe(&shrunk(now)), None, "now {now}");
+    }
+    assert_eq!(monitor.healing(), Some(3));
+    // A fourth voter joins; demoting 3 now leaves {1, 4}, so the
+    // withheld demotion is re-emitted.
+    let grown = obs(
+        9,
+        1,
+        100,
+        membership(&[1, 3, 4], &[]),
+        vec![healthy(1, 100), failing(3, 90), healthy(4, 100)],
+    );
+    assert_eq!(monitor.observe(&grown), Some(HealAction::Demote(3)));
+}
+
+#[test]
+fn reemit_never_demotes_without_a_healthy_majority_left_behind() {
+    // Rule (1), second half, on the re-emit path: Demote(5) is emitted
+    // from five healthy-but-one voters, the host never applies it, and
+    // 3 and 4 start failing meanwhile. Re-emitting would leave healthy
+    // {1, 2} of remaining {1, 2, 3, 4}, not a majority.
+    let mut monitor = HealthMonitor::new(config());
+    let round = |now, three: MemberHealth, four: MemberHealth| {
+        obs(
+            now,
+            1,
+            100,
+            membership(&[1, 2, 3, 4, 5], &[]),
+            vec![
+                healthy(1, 100),
+                healthy(2, 100),
+                three,
+                four,
+                failing(5, 90),
+            ],
+        )
+    };
+    for now in 0..2 {
+        assert_eq!(
+            monitor.observe(&round(now, healthy(3, 100), healthy(4, 100))),
+            None
+        );
+    }
+    assert_eq!(
+        monitor.observe(&round(2, healthy(3, 100), healthy(4, 100))),
+        Some(HealAction::Demote(5))
+    );
+    for now in 3..9 {
+        assert_eq!(
+            monitor.observe(&round(now, failing(3, 100), failing(4, 100))),
+            None,
+            "now {now}"
+        );
+    }
+    assert_eq!(monitor.healing(), Some(5));
+    // 3 and 4 recover: the withheld demotion is re-emitted.
+    assert_eq!(
+        monitor.observe(&round(9, healthy(3, 100), healthy(4, 100))),
+        Some(HealAction::Demote(5))
+    );
+}

@@ -42,7 +42,12 @@
 //! If the host does not apply an emitted action (the proposal is refused
 //! or lost), the same action is re-emitted once
 //! [`HealConfig::cooldown_ticks`] have passed without the membership
-//! reflecting it, so a lost proposal cannot wedge healing forever.
+//! reflecting it, so a lost proposal cannot wedge healing forever. A
+//! demotion re-emit re-runs the rule 1 and rule 5 checks against the
+//! current membership and leadership, which may have changed since the
+//! first emission; while either check fails the demotion is withheld
+//! (the member stays in healing, so rule 2 still applies) and re-emitted
+//! on the first round where it is safe again.
 
 use std::collections::BTreeMap;
 
@@ -257,13 +262,24 @@ impl HealthMonitor {
                     self.advance_resync(id, None, obs)
                 } else if obs.now.saturating_sub(since) >= self.config.cooldown_ticks {
                     // The proposal was lost or refused; re-emit rather
-                    // than wedge. The member is still a voter, so rule 2
-                    // still bars demoting anyone else meanwhile.
-                    self.healing = Some(Healing {
-                        id,
-                        phase: Phase::DemotePending { since: obs.now },
-                    });
-                    Some(HealAction::Demote(id))
+                    // than wedge. Membership and leadership may have
+                    // changed since the first emission, so re-run the
+                    // rule 1 and rule 5 checks `maybe_demote` applies:
+                    // a re-emit must never demote the sitting leader or
+                    // leave an unsafe voter set behind. If the re-check
+                    // fails, stay in DemotePending with the original
+                    // `since`, so the demotion is re-emitted on the
+                    // first later round where it is safe again; rule 2
+                    // keeps barring any other demotion meanwhile.
+                    if id == obs.leader || !self.demote_is_safe(obs, id) {
+                        None
+                    } else {
+                        self.healing = Some(Healing {
+                            id,
+                            phase: Phase::DemotePending { since: obs.now },
+                        });
+                        Some(HealAction::Demote(id))
+                    }
                 } else {
                     None
                 }
