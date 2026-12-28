@@ -14,7 +14,10 @@
 //! consensus, where entering a joint (old + new voter set) configuration and
 //! then finalizing it replaces the whole voter set. While joint, every
 //! quorum (election, commit, check-quorum, ReadIndex) requires a majority
-//! of both voter sets.
+//! of both voter sets. The [`heal`] module is the self-healing decision
+//! core: fed per-member health observations, it decides when to demote a
+//! failing voter to learner and when to promote it back, without
+//! performing I/O itself.
 //!
 //! # Host contract
 //! For every [`Output`], in this order:
@@ -44,6 +47,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod heal;
 pub mod sim;
 mod wire;
 
@@ -95,6 +99,13 @@ pub struct Membership {
 pub enum ConfChange {
     AddLearner(NodeId),
     Promote(NodeId),
+    /// Demote a voter to learner: it keeps receiving the log but no
+    /// longer counts towards quorums. The self-healing path
+    /// ([`heal`]) uses this for a persistently failing voter and
+    /// `Promote` to bring it back after resync; `Remove` followed by
+    /// `AddLearner` would need two changes and drop the member (and its
+    /// replication progress) in between.
+    Demote(NodeId),
     Remove(NodeId),
     /// Enter a joint configuration whose new voter set is the given set.
     /// The set must be non-empty, differ from the current voters, and not
@@ -145,19 +156,23 @@ impl Membership {
 
     /// The membership after `cc`, or `None` if `cc` does not apply (adding an
     /// existing member, promoting a non-learner, removing a non-member or
-    /// the last voter, entering a joint configuration from a joint one or
-    /// with an empty/unchanged/learner-containing new set or from an empty
+    /// the last voter, demoting a non-voter or the last voter, entering a
+    /// joint configuration from a joint one or with an
+    /// empty/unchanged/learner-containing new set or from an empty
     /// voter set, finalizing a non-joint configuration or one whose new
     /// set is empty). While joint, only `AddLearner` (of a node in
-    /// neither voter set) and `FinalizeJoint` apply: `Promote` and `Remove`
-    /// would be ambiguous about which voter set they edit, so they are
-    /// refused until the configuration is finalized.
+    /// neither voter set) and `FinalizeJoint` apply: `Promote`, `Demote`
+    /// and `Remove` would be ambiguous about which voter set they edit,
+    /// so they are refused until the configuration is finalized.
     pub fn apply(&self, cc: ConfChange) -> Option<Membership> {
         let mut m = self.clone();
         let ok = match cc {
             ConfChange::AddLearner(id) => !m.contains(id) && m.learners.insert(id),
             ConfChange::Promote(id) => {
                 !m.is_joint() && m.learners.remove(&id) && m.voters.insert(id)
+            }
+            ConfChange::Demote(id) => {
+                !m.is_joint() && m.voters.len() > 1 && m.voters.remove(&id) && m.learners.insert(id)
             }
             ConfChange::Remove(id) => {
                 !m.is_joint()
