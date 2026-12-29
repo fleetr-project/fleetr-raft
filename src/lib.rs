@@ -371,6 +371,12 @@ pub struct Node {
     votes: BTreeSet<NodeId>,
     next: BTreeMap<NodeId, Index>,
     matched: BTreeMap<NodeId, Index>,
+    /// Leader only: per peer, the (index, term) of the snapshot last sent
+    /// and the tick it was sent at, so an unacknowledged snapshot is not
+    /// sent again at every heartbeat (see `send_append`).
+    snap_sent: BTreeMap<NodeId, (Index, Term, u64)>,
+    /// Monotonic tick count; only differences are used.
+    ticks: u64,
     /// Check-quorum: peers heard from in the current period (leader only).
     active: BTreeSet<NodeId>,
     quorum_elapsed: u32,
@@ -424,6 +430,8 @@ impl Node {
             votes: BTreeSet::new(),
             next: BTreeMap::new(),
             matched: BTreeMap::new(),
+            snap_sent: BTreeMap::new(),
+            ticks: 0,
             active: BTreeSet::new(),
             quorum_elapsed: 0,
             read_seq: 0,
@@ -576,6 +584,7 @@ impl Node {
     }
 
     fn tick(&mut self) {
+        self.ticks = self.ticks.saturating_add(1);
         self.elapsed = self.elapsed.saturating_add(1);
         if self.role == Role::Leader {
             self.quorum_elapsed += 1;
@@ -609,6 +618,7 @@ impl Node {
         self.role = Role::Follower;
         self.leader = leader;
         self.votes.clear();
+        self.snap_sent.clear();
         for (_, ctx, _) in std::mem::take(&mut self.reads) {
             self.out.reads.push(ReadState { ctx, index: None });
         }
@@ -664,6 +674,7 @@ impl Node {
         self.read_acks.clear();
         self.next.clear();
         self.matched.clear();
+        self.snap_sent.clear();
         self.sync_progress();
         // A no-op entry of the new term lets earlier-term entries commit (§5.4.2).
         self.append_local(Vec::new(), None);
@@ -677,6 +688,7 @@ impl Node {
         let conf = &self.conf;
         self.next.retain(|p, _| conf.contains(*p));
         self.matched.retain(|p, _| conf.contains(*p));
+        self.snap_sent.retain(|p, _| conf.contains(*p));
         for p in conf
             .all_voters()
             .into_iter()
@@ -791,9 +803,29 @@ impl Node {
     fn send_append(&mut self, to: NodeId) {
         let prev_index = self.next[&to] - 1;
         if prev_index < self.snap.index {
-            // shortcut: the whole snapshot goes in one message and is resent on
-            // every heartbeat until acknowledged. Revisit with chunked,
-            // flow-controlled transfer once snapshots get large.
+            // shortcut: the whole snapshot goes in one message (no chunking
+            // or flow control). Revisit with chunked, flow-controlled
+            // transfer once snapshots get large.
+            //
+            // Send at once when nothing is outstanding for this peer or the
+            // snapshot has advanced since the last send; otherwise suppress
+            // resends for one election timeout, so a lagging follower does
+            // not get the whole snapshot on every heartbeat. One election
+            // timeout bounds the delay after a dropped snapshot to the same
+            // order as the follower's own election timer, and needs no new
+            // configuration. The outstanding entry is cleared when the peer
+            // acknowledges at or past the snapshot index, when leadership
+            // is lost, and when the peer leaves the membership.
+            let resend_after = u64::from(self.cfg.election_ticks);
+            if let Some(&(index, term, sent_at)) = self.snap_sent.get(&to) {
+                if (index, term) == (self.snap.index, self.snap.term)
+                    && self.ticks.saturating_sub(sent_at) < resend_after
+                {
+                    return;
+                }
+            }
+            self.snap_sent
+                .insert(to, (self.snap.index, self.snap.term, self.ticks));
             return self.send(to, self.term, Body::Snapshot(self.snap.clone()));
         }
         let prev_term = self.term_at(prev_index).expect("next index within log");
@@ -1073,6 +1105,11 @@ impl Node {
             return;
         }
         if success {
+            if index >= self.snap.index {
+                // The peer holds the snapshot (its reply index is at least
+                // the snapshot index), so nothing is outstanding.
+                self.snap_sent.remove(&from);
+            }
             if index > matched {
                 self.matched.insert(from, index);
                 self.maybe_commit();
@@ -1556,6 +1593,142 @@ mod tests {
         // A restart from the snapshot resumes after it.
         let f2 = Node::restore(cfg(3, 3), f.hard_state(), f.snapshot().cloned(), vec![]);
         assert_eq!((f2.commit(), f2.last_index()), (3, 3));
+    }
+
+    /// Leader 1 of 3 with entries 1..=4 committed (2 acked), compacted to a
+    /// snapshot at index 3. Follower 3 has acked nothing, so it needs the
+    /// snapshot; no heartbeat has been sent since compaction.
+    fn leader_with_snapshot() -> (Node, Snapshot) {
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        for _ in 0..3 {
+            l.step(Input::Propose(b"x".to_vec()));
+        }
+        ack(&mut l, 2, 4);
+        let snap = l
+            .step(Input::Compact {
+                index: 3,
+                data: b"img".to_vec(),
+            })
+            .snapshot
+            .expect("snapshot");
+        (l, snap)
+    }
+
+    /// Tick one heartbeat interval (2 ticks in `cfg`) and return the bodies
+    /// sent to `to` across it.
+    fn heartbeat_bodies(l: &mut Node, to: NodeId) -> Vec<Body> {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            bodies.extend(
+                l.step(Input::Tick)
+                    .messages
+                    .into_iter()
+                    .filter(|m| m.to == to)
+                    .map(|m| m.body),
+            );
+        }
+        bodies
+    }
+
+    #[test]
+    fn snapshot_is_not_resent_on_every_heartbeat() {
+        let (mut l, snap) = leader_with_snapshot();
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        // Three more heartbeats (6 ticks, inside the 10-tick resend
+        // interval): nothing at all goes to the lagging follower.
+        for _ in 0..3 {
+            assert_eq!(heartbeat_bodies(&mut l, 3), vec![]);
+        }
+    }
+
+    #[test]
+    fn dropped_snapshot_is_resent_after_the_resend_interval() {
+        let (mut l, snap) = leader_with_snapshot();
+        assert_eq!(
+            heartbeat_bodies(&mut l, 3),
+            vec![Body::Snapshot(snap.clone())]
+        );
+        // The snapshot is dropped (no ack). Heartbeats at +2/+4/+6/+8
+        // ticks stay silent; the one at +10 ticks (one election timeout,
+        // the resend interval) sends it again, so liveness does not
+        // depend on the first copy arriving.
+        for _ in 0..4 {
+            assert_eq!(heartbeat_bodies(&mut l, 3), vec![]);
+        }
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+    }
+
+    #[test]
+    fn snapshot_ack_resumes_append_and_stops_snapshots() {
+        let (mut l, snap) = leader_with_snapshot();
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        // Follower 3 installs it and acks index 3: the leader immediately
+        // continues with the entries after the snapshot.
+        let out = ack(&mut l, 3, 3);
+        match &out.messages[0].body {
+            Body::Append {
+                prev_index,
+                entries,
+                ..
+            } => assert_eq!((*prev_index, entries.len()), (3, 1)),
+            b => panic!("expected Append, got {b:?}"),
+        }
+        // Later heartbeats are plain Appends, never another Snapshot.
+        for _ in 0..6 {
+            for body in heartbeat_bodies(&mut l, 3) {
+                assert!(matches!(body, Body::Append { .. }), "got {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn advanced_snapshot_is_sent_without_waiting_for_the_interval() {
+        let (mut l, snap) = leader_with_snapshot();
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        // Compact further (index 4 is committed and applied) well inside
+        // the resend interval: the newer snapshot goes out at once instead
+        // of waiting for the interval of the superseded one.
+        let newer = l
+            .step(Input::Compact {
+                index: 4,
+                data: b"img2".to_vec(),
+            })
+            .snapshot
+            .expect("newer snapshot");
+        assert_eq!(newer.index, 4);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(newer)]);
+    }
+
+    #[test]
+    fn removed_peer_gets_a_fresh_snapshot_when_it_rejoins() {
+        let (mut l, snap) = leader_with_snapshot();
+        assert_eq!(
+            heartbeat_bodies(&mut l, 3),
+            vec![Body::Snapshot(snap.clone())]
+        );
+        // Remove 3 (conf entry 5, committed by 2's ack), then re-add it as
+        // a learner (conf entry 6). Removal must clear the outstanding
+        // snapshot state for 3.
+        assert!(l
+            .step(Input::ProposeConf(ConfChange::Remove(3)))
+            .proposed
+            .is_some());
+        ack(&mut l, 2, 5);
+        assert!(l
+            .step(Input::ProposeConf(ConfChange::AddLearner(3)))
+            .proposed
+            .is_some());
+        // The rejoined learner reports it matches nothing, so its next
+        // index drops into the compacted region: a snapshot is sent
+        // immediately, not suppressed by the pre-removal send.
+        let body = Body::AppendResp {
+            success: false,
+            index: 0,
+        };
+        let out = l.step(msg(3, 1, l.term(), body));
+        let bodies: Vec<_> = out.messages.into_iter().map(|m| m.body).collect();
+        assert_eq!(bodies, vec![Body::Snapshot(snap)]);
     }
 
     #[test]
