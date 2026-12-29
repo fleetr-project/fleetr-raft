@@ -361,6 +361,13 @@ pub struct Node {
     /// Latest membership in the log and the index that set it.
     conf: Membership,
     conf_index: Index,
+    /// Every configuration entry currently in the log, oldest first, so the
+    /// effective membership is maintained incrementally: appending a
+    /// configuration entry pushes here, truncating pops the entries it
+    /// removed, and compaction/snapshot installation drop the covered
+    /// prefix. The effective membership is the last entry here, or the
+    /// snapshot membership when this is empty.
+    conf_history: Vec<(Index, Membership)>,
     commit: Index,
     applied: Index,
     /// Ticks since the last leader contact (follower), the start of the
@@ -425,6 +432,7 @@ impl Node {
             log,
             conf: Membership::default(),
             conf_index: 0,
+            conf_history: Vec::new(),
             elapsed: 0,
             timeout: 0,
             votes: BTreeSet::new(),
@@ -439,7 +447,12 @@ impl Node {
             reads: VecDeque::new(),
             out: Output::default(),
         };
-        n.refresh_conf();
+        n.conf_history = n
+            .log
+            .iter()
+            .filter_map(|e| e.conf.clone().map(|m| (e.index, m)))
+            .collect();
+        n.sync_conf();
         n.reset_timer();
         n
     }
@@ -563,14 +576,33 @@ impl Node {
         });
     }
 
-    /// Recompute the membership from the latest configuration entry.
-    // shortcut: scans the log on every log change; fine while compaction keeps
-    // the log short. Revisit if appends show up in profiles.
-    fn refresh_conf(&mut self) {
-        (self.conf, self.conf_index) = match self.log.iter().rev().find(|e| e.conf.is_some()) {
-            Some(e) => (e.conf.clone().expect("conf entry"), e.index),
+    /// Set the effective membership from `conf_history` (the latest
+    /// configuration entry still in the log) or, when the log holds none,
+    /// from the snapshot. Callers maintain `conf_history` alongside every
+    /// log/snapshot mutation, so this never scans the log.
+    fn sync_conf(&mut self) {
+        (self.conf, self.conf_index) = match self.conf_history.last() {
+            Some((index, m)) => (m.clone(), *index),
             None => (self.snap.membership.clone(), self.snap.index),
         };
+    }
+
+    /// Drop configuration entries at or after `index` (a truncation cut the
+    /// log there). Returns true if any were dropped, i.e. the effective
+    /// membership may have reverted to an earlier configuration.
+    fn truncate_conf_history(&mut self, index: Index) -> bool {
+        let keep = self.conf_history.partition_point(|(i, _)| *i < index);
+        let dropped = keep < self.conf_history.len();
+        self.conf_history.truncate(keep);
+        dropped
+    }
+
+    /// Drop configuration entries at or before `index` (compaction or a
+    /// snapshot now covers them; the snapshot membership carries the latest
+    /// of them).
+    fn drop_covered_conf_history(&mut self, index: Index) {
+        let covered = self.conf_history.partition_point(|(i, _)| *i <= index);
+        self.conf_history.drain(..covered);
     }
 
     fn reset_timer(&mut self) {
@@ -708,6 +740,11 @@ impl Node {
             data,
             conf,
         };
+        if let Some(m) = &e.conf {
+            self.conf_history.push((e.index, m.clone()));
+            self.conf = m.clone();
+            self.conf_index = e.index;
+        }
         self.log.push(e.clone());
         self.out.persist.push(e);
         self.last_index()
@@ -724,7 +761,6 @@ impl Node {
             return;
         };
         self.out.proposed = Some(self.append_local(Vec::new(), Some(m)));
-        self.refresh_conf();
         self.sync_progress();
         self.broadcast_append();
         self.maybe_commit();
@@ -735,21 +771,25 @@ impl Node {
             return;
         }
         let term = self.term_at(index).expect("applied entry in log");
-        let membership = match self.log[..(index - self.snap.index) as usize]
-            .iter()
-            .rev()
-            .find_map(|e| e.conf.clone())
-        {
-            Some(m) => m,
+        // The snapshot membership is the latest configuration at or before
+        // `index`: the last covered history entry, else the old snapshot's.
+        let covered = self.conf_history.partition_point(|(i, _)| *i <= index);
+        let membership = match covered.checked_sub(1) {
+            Some(i) => self.conf_history[i].1.clone(),
             None => self.snap.membership.clone(),
         };
         self.log.drain(..(index - self.snap.index) as usize);
+        self.drop_covered_conf_history(index);
         self.snap = Snapshot {
             index,
             term,
             membership,
             data,
         };
+        // If the latest configuration was just compacted away, conf_index
+        // advances to the snapshot index; a later configuration entry in
+        // the remaining log keeps its own index.
+        self.sync_conf();
         self.out.snapshot = Some(self.snap.clone());
     }
 
@@ -1043,7 +1083,7 @@ impl Node {
             return self.send(from, self.term, body);
         }
         let match_index = prev_index + entries.len() as Index;
-        let mut changed = false;
+        let mut conf_changed = false;
         for e in entries {
             match self.term_at(e.index) {
                 Some(t) if t == e.term => continue,
@@ -1052,15 +1092,19 @@ impl Node {
                     // past our commit, so this is a local bug, not a peer's.
                     assert!(e.index > self.commit, "conflict at committed index");
                     self.log.truncate((e.index - self.snap.index - 1) as usize);
+                    conf_changed |= self.truncate_conf_history(e.index);
                 }
                 None => {}
             }
-            changed = true;
+            if let Some(m) = &e.conf {
+                self.conf_history.push((e.index, m.clone()));
+                conf_changed = true;
+            }
             self.log.push(e.clone());
             self.out.persist.push(e);
         }
-        if changed {
-            self.refresh_conf();
+        if conf_changed {
+            self.sync_conf();
         }
         // Bound by match_index, not last_index: entries past it are unverified.
         self.commit = self.commit.max(commit.min(match_index));
@@ -1077,14 +1121,18 @@ impl Node {
         }
         if s.index > self.commit {
             if self.term_at(s.index) == Some(s.term) {
+                // Keep the matching suffix, including any configuration
+                // entries in it; the snapshot covers the rest.
                 self.log.drain(..(s.index - self.snap.index) as usize);
+                self.drop_covered_conf_history(s.index);
             } else {
                 self.log.clear();
+                self.conf_history.clear();
             }
             self.commit = s.index;
             self.applied = s.index;
             self.snap = s;
-            self.refresh_conf();
+            self.sync_conf();
             self.out.snapshot = Some(self.snap.clone());
         }
         let body = Body::AppendResp {
@@ -2369,6 +2417,95 @@ mod tests {
         assert_eq!(r.membership(), l.membership());
         let r = Node::restore(cfg(1, 1), l.hard_state(), l.snapshot().cloned(), vec![]);
         assert_eq!(r.membership().learners, voters(&[2]));
+    }
+
+    #[test]
+    fn truncated_conf_entry_reverts_membership() {
+        // Membership is tracked incrementally, so truncating the latest
+        // configuration entry must revert to the previous configuration,
+        // and truncating the last one must revert to the snapshot
+        // membership (here the bootstrap voters at index 0).
+        let conf = |term, index, learners: &[NodeId]| Entry {
+            term,
+            index,
+            data: vec![],
+            conf: Some(Membership {
+                voters: voters(&[1, 2, 3]),
+                learners: voters(learners),
+                new_voters: None,
+            }),
+        };
+        let append = |prev_index, prev_term, entries| Body::Append {
+            prev_index,
+            prev_term,
+            entries,
+            commit: 0,
+        };
+        let mut n = Node::new(cfg(1, 3));
+        n.step(msg(
+            2,
+            1,
+            1,
+            append(0, 0, vec![conf(1, 1, &[4]), e(1, 2), conf(1, 3, &[4, 5])]),
+        ));
+        assert_eq!(n.membership().learners, voters(&[4, 5]));
+        assert_eq!(n.conf_index, 3);
+
+        // A conflicting entry at index 3 truncates the second configuration.
+        n.step(msg(2, 1, 2, append(2, 1, vec![e(2, 3)])));
+        assert_eq!(n.membership().learners, voters(&[4]));
+        assert_eq!(n.conf_index, 1);
+
+        // Truncating the remaining configuration reverts to the snapshot
+        // (bootstrap) membership at the snapshot index.
+        n.step(msg(2, 1, 3, append(0, 0, vec![e(3, 1)])));
+        assert_eq!(n.membership().voters, voters(&[1, 2, 3]));
+        assert!(n.membership().learners.is_empty());
+        assert_eq!(n.conf_index, 0);
+
+        // Same fallback against a real snapshot: a configuration entry after
+        // the snapshot is truncated away, leaving the snapshot membership
+        // and its index.
+        let snap = Snapshot {
+            index: 2,
+            term: 1,
+            membership: Membership {
+                voters: voters(&[1, 2, 3]),
+                learners: voters(&[4]),
+                new_voters: None,
+            },
+            data: vec![],
+        };
+        let mut n = Node::restore(
+            cfg(1, 3),
+            HardState {
+                term: 1,
+                voted_for: None,
+            },
+            Some(snap),
+            vec![conf(1, 3, &[4, 5])],
+        );
+        assert_eq!(n.membership().learners, voters(&[4, 5]));
+        assert_eq!(n.conf_index, 3);
+        n.step(msg(2, 1, 2, append(2, 1, vec![e(2, 3)])));
+        assert_eq!(n.membership().learners, voters(&[4]));
+        assert_eq!(n.conf_index, 2, "snapshot index, not the truncated entry");
+
+        // Compacting past the latest configuration keeps the membership and
+        // advances conf_index to the snapshot index.
+        let mut l = Node::new(cfg(1, 1));
+        while l.role() != Role::Leader {
+            l.step(Input::Tick);
+        }
+        l.step(Input::ProposeConf(ConfChange::AddLearner(2)));
+        l.step(Input::Propose(b"x".to_vec()));
+        assert_eq!(l.conf_index, 2);
+        l.step(Input::Compact {
+            index: 3,
+            data: vec![],
+        });
+        assert_eq!(l.membership().learners, voters(&[2]));
+        assert_eq!(l.conf_index, 3);
     }
 
     #[test]
