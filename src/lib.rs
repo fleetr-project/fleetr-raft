@@ -1294,7 +1294,15 @@ impl Node {
             // Already covered (installed earlier, or committed past it):
             // tell the leader the transfer is done so it can move on to
             // Append, e.g. when the final acknowledgement was dropped.
-            self.snap_partial = None;
+            // A delayed covered chunk must not clear a partial of a
+            // newer snapshot still being received.
+            if self
+                .snap_partial
+                .as_ref()
+                .is_none_or(|p| (p.index, p.term) <= (c.index, c.term))
+            {
+                self.snap_partial = None;
+            }
             return reply(self, c.index, c.term, c.total, false, true);
         }
         // Decide whether this chunk starts/continues our partial copy or
@@ -1453,14 +1461,22 @@ impl Node {
             return;
         }
         let received = received as usize;
-        let stale = received < t.acked;
-        if received > t.acked {
+        if received < t.acked {
+            // The follower holds less than it once acknowledged: it
+            // restarted mid-transfer and lost its volatile partial (or
+            // this is a reordered stale ack). Rewind to what it reports
+            // and resume from there; duplicate chunks from a merely
+            // stale ack are trimmed by the follower, while never
+            // rewinding would stall a restarted follower forever.
+            t.acked = received;
+            t.sent = received;
+        } else if received > t.acked {
             t.acked = received;
         }
         // The follower may hold bytes from an earlier transfer of the same
         // snapshot that this transfer has not sent yet.
         t.sent = t.sent.max(t.acked);
-        if gap && !stale {
+        if gap {
             // The follower is missing bytes we already sent (a chunk was
             // dropped, or reordered past its buffer): rewind so the next
             // send resumes exactly at the acknowledged prefix. Chunks the
@@ -2375,6 +2391,129 @@ mod tests {
         let installed = out.snapshot.expect("installed");
         assert_eq!(installed.index, 4);
         assert!(installed.data.iter().all(|&b| b == 4));
+    }
+
+    #[test]
+    fn delayed_covered_chunk_does_not_clear_a_newer_partial() {
+        let membership = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: BTreeSet::new(),
+            new_voters: None,
+        };
+        let chunk = |index: Index, offset: u64, total: u64, byte: u8| {
+            Body::SnapshotChunk(SnapshotChunk {
+                index,
+                term: 1,
+                membership: membership.clone(),
+                offset,
+                total,
+                data: vec![byte; SNAPSHOT_CHUNK_BYTES],
+            })
+        };
+        let mut f = Node::new(cfg(3, 3));
+        // Install the snapshot at index 3, then receive the first half
+        // of a newer one at index 4.
+        f.step(msg(1, 3, 1, chunk(3, 0, SNAPSHOT_CHUNK_BYTES as u64, 3)));
+        assert_eq!(f.commit(), 3);
+        f.step(msg(
+            1,
+            3,
+            1,
+            chunk(4, 0, (2 * SNAPSHOT_CHUNK_BYTES) as u64, 4),
+        ));
+        // A delayed chunk of the already-covered index 3 snapshot
+        // (reorder) is answered done but must not clear the newer
+        // partial.
+        let out = f.step(msg(1, 3, 1, chunk(3, 0, SNAPSHOT_CHUNK_BYTES as u64, 3)));
+        assert_eq!(
+            out.messages[0].body,
+            Body::SnapshotResp {
+                index: 3,
+                term: 1,
+                received: SNAPSHOT_CHUNK_BYTES as u64,
+                gap: false,
+                done: true
+            }
+        );
+        // The newer snapshot's second half still installs exactly its
+        // payload.
+        let out = f.step(msg(
+            1,
+            3,
+            1,
+            chunk(
+                4,
+                SNAPSHOT_CHUNK_BYTES as u64,
+                (2 * SNAPSHOT_CHUNK_BYTES) as u64,
+                4,
+            ),
+        ));
+        let installed = out.snapshot.expect("installed");
+        assert_eq!(installed.index, 4);
+        assert!(installed.data.iter().all(|&b| b == 4));
+    }
+
+    #[test]
+    fn transfer_recovers_when_the_follower_restarts_mid_transfer() {
+        let total = SNAPSHOT_CHUNK_BYTES * 6 + 123;
+        let (mut l, snap) = leader_with_large_snapshot(total);
+        let mut f = Node::new(cfg(3, 3));
+
+        // Chunk 0 is delivered and acknowledged, so the leader's acked
+        // prefix advances past it.
+        let first = chunks_of(&heartbeat_bodies(&mut l, 3));
+        let out = f.step(msg(1, 3, 1, Body::SnapshotChunk(first[0].clone())));
+        let resp = out.messages[0].body.clone();
+        let out = l.step(msg(3, 1, 1, resp));
+        let mut to_follower: Vec<Body> = first[1..]
+            .iter()
+            .cloned()
+            .map(Body::SnapshotChunk)
+            .collect();
+        to_follower.extend(
+            out.messages
+                .into_iter()
+                .filter(|m| m.to == 3)
+                .map(|m| m.body),
+        );
+
+        // The follower restarts: its volatile partial is gone, so every
+        // later chunk is answered with a gap ack reporting received=0,
+        // below the leader's acked prefix. The leader must rewind and
+        // resend from there instead of stalling forever.
+        let mut f = Node::new(cfg(3, 3));
+        let mut resent_offsets: Vec<u64> = Vec::new();
+        for _ in 0..100 {
+            if f.snapshot().is_some() {
+                break;
+            }
+            let mut to_leader = Vec::new();
+            for body in to_follower.drain(..) {
+                let out = f.step(msg(1, 3, 1, body));
+                to_leader.extend(out.messages.into_iter().map(|m| m.body));
+            }
+            for body in to_leader {
+                let out = l.step(msg(3, 1, 1, body));
+                for m in out.messages.into_iter().filter(|m| m.to == 3) {
+                    if let Body::SnapshotChunk(c) = &m.body {
+                        resent_offsets.push(c.offset);
+                    }
+                    to_follower.push(m.body);
+                }
+            }
+            for body in heartbeat_bodies(&mut l, 3) {
+                if let Body::SnapshotChunk(c) = &body {
+                    resent_offsets.push(c.offset);
+                }
+                to_follower.push(body);
+            }
+        }
+        assert!(
+            resent_offsets.contains(&0),
+            "chunk 0 was never resent after the restart: {resent_offsets:?}"
+        );
+        assert_eq!(f.snapshot(), Some(&snap));
+        assert_eq!(f.commit(), 3);
     }
 
     #[test]
