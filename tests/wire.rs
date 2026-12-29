@@ -2,7 +2,7 @@
 
 use fleetr_raft::{
     Body, ConfChange, Config, DecodeError, Entry, Input, Membership, Message, Node, NodeId,
-    Snapshot, WIRE_VERSION,
+    SnapshotChunk, WIRE_VERSION,
 };
 use std::collections::{BTreeSet, VecDeque};
 
@@ -83,12 +83,28 @@ fn every_body() -> Vec<Message> {
             success: false,
             index: 0,
         }),
-        msg(Body::Snapshot(Snapshot {
+        msg(Body::SnapshotChunk(SnapshotChunk {
             index: 100,
             term: 4,
             membership: conf,
+            offset: 300,
+            total: 900,
             data: vec![1; 300],
         })),
+        msg(Body::SnapshotResp {
+            index: 100,
+            term: 4,
+            received: 600,
+            gap: true,
+            done: false,
+        }),
+        msg(Body::SnapshotResp {
+            index: 100,
+            term: 4,
+            received: 900,
+            gap: false,
+            done: true,
+        }),
         msg(Body::ReadProbe { seq: 42 }),
         msg(Body::ReadProbeResp { seq: 43 }),
     ]
@@ -145,13 +161,17 @@ fn wire_rejects_oversized_lengths_without_allocating() {
     append[n - 4..].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(Message::decode(&append), Err(DecodeError::Truncated));
 
-    let mut snap = msg(Body::Snapshot(Snapshot {
+    let mut snap = msg(Body::SnapshotChunk(SnapshotChunk {
+        index: 0,
+        term: 0,
         membership: Membership {
             voters: set(&[1]),
             learners: set(&[]),
             new_voters: None,
         },
-        ..Snapshot::default()
+        offset: 0,
+        total: 0,
+        data: vec![],
     }))
     .encode();
     let n = snap.len();
@@ -203,10 +223,12 @@ fn wire_rejects_invalid_memberships() {
         },
     ];
     for m in invalid {
-        let snap = msg(Body::Snapshot(Snapshot {
+        let snap = msg(Body::SnapshotChunk(SnapshotChunk {
             index: 10,
             term: 2,
             membership: m.clone(),
+            offset: 0,
+            total: 0,
             data: vec![],
         }));
         assert_eq!(
@@ -259,6 +281,8 @@ fn wire_rejects_invalid_memberships() {
                 put_set(&mut w, ids);
             }
         }
+        w.extend_from_slice(&0u64.to_be_bytes()); // offset
+        w.extend_from_slice(&0u64.to_be_bytes()); // total
         w.extend_from_slice(&0u32.to_be_bytes());
         w
     }
@@ -327,7 +351,8 @@ fn wire_round_trips_simulated_traffic() {
                 Body::Append { entries, .. } if !entries.is_empty() => "append",
                 Body::Append { .. } => "heartbeat",
                 Body::AppendResp { .. } => "append_resp",
-                Body::Snapshot(_) => "snapshot",
+                Body::SnapshotChunk(_) => "snapshot",
+                Body::SnapshotResp { .. } => "snapshot_resp",
                 Body::ReadProbe { .. } => "read_probe",
                 Body::ReadProbeResp { .. } => "read_probe_resp",
             });
@@ -441,6 +466,7 @@ fn wire_round_trips_simulated_traffic() {
         "heartbeat",
         "append_resp",
         "snapshot",
+        "snapshot_resp",
         "read_probe",
         "read_probe_resp",
     ] {
@@ -488,7 +514,7 @@ fn wire_layout_is_stable() {
         1,
         2,
         3,
-        Body::Snapshot(Snapshot {
+        Body::SnapshotChunk(SnapshotChunk {
             index: 10,
             term: 2,
             membership: Membership {
@@ -496,10 +522,12 @@ fn wire_layout_is_stable() {
                 learners: set(&[]),
                 new_voters: None,
             },
+            offset: 0,
+            total: 2,
             data: vec![0xAA, 0xBB],
         }),
     );
-    const HEAD: &str = "02 0000000000000001 0000000000000002 0000000000000003";
+    const HEAD: &str = "03 0000000000000001 0000000000000002 0000000000000003";
     // Membership ends voters, learners, joint flag, and the new voter set
     // when joint.
     let append_hex = format!(
@@ -510,16 +538,25 @@ fn wire_layout_is_stable() {
     );
     let snapshot_hex = format!(
         "{HEAD} 06 000000000000000a 0000000000000002 \
-         00000001 0000000000000001 00000000 00 00000002 aabb"
+         00000001 0000000000000001 00000000 00 \
+         0000000000000000 0000000000000002 00000002 aabb"
     );
     assert_eq!(append.encode(), hex(&append_hex));
     assert_eq!(Message::decode(&hex(&append_hex)), Ok(append.clone()));
     assert_eq!(snapshot.encode(), hex(&snapshot_hex));
     assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot.clone()));
 
-    // Version 1 (pre-joint) messages still decode, with memberships read as
-    // non-joint: these are the exact bytes the previous build produced for
-    // the snapshot above and for an Append carrying a plain membership.
+    // Older versions still decode: version 2 sent the whole snapshot in
+    // one message (read here as a single complete chunk), and version 1
+    // (pre-joint) memberships read as non-joint. These are the exact
+    // bytes previous builds produced for the snapshot above and for an
+    // Append carrying a plain membership.
+    const HEAD_V2: &str = "02 0000000000000001 0000000000000002 0000000000000003";
+    let snapshot_v2 = format!(
+        "{HEAD_V2} 06 000000000000000a 0000000000000002 \
+         00000001 0000000000000001 00000000 00 00000002 aabb"
+    );
+    assert_eq!(Message::decode(&hex(&snapshot_v2)), Ok(snapshot.clone()));
     const HEAD_V1: &str = "01 0000000000000001 0000000000000002 0000000000000003";
     let snapshot_v1 = format!(
         "{HEAD_V1} 06 000000000000000a 0000000000000002 \
@@ -562,6 +599,16 @@ fn wire_layout_is_stable() {
             },
             "05 01 0000000000000055",
         ),
+        (
+            Body::SnapshotResp {
+                index: 0x11,
+                term: 0x22,
+                received: 0x33,
+                gap: true,
+                done: false,
+            },
+            "09 0000000000000011 0000000000000022 0000000000000033 01 00",
+        ),
         (Body::ReadProbe { seq: 0x66 }, "07 0000000000000066"),
         (Body::ReadProbeResp { seq: 0x77 }, "08 0000000000000077"),
     ];
@@ -574,8 +621,8 @@ fn wire_layout_is_stable() {
 
     // Tag byte of every body, at offset 25 (version + three u64).
     let tags: Vec<u8> = every_body().iter().map(|m| m.encode()[25]).collect();
-    assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8]);
-    assert_eq!(WIRE_VERSION, 2);
+    assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 9, 9, 7, 8]);
+    assert_eq!(WIRE_VERSION, 3);
 }
 
 fn msg_at(from: NodeId, to: NodeId, term: u64, body: Body) -> Message {

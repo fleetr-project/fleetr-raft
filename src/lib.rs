@@ -60,6 +60,15 @@ pub type Index = u64;
 /// Maximum number of entries per Append message.
 const MAX_BATCH: usize = 64;
 
+/// Maximum snapshot payload bytes per [`Body::SnapshotChunk`] message, so a
+/// snapshot of any size crosses the network as bounded messages.
+pub const SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of unacknowledged snapshot chunks in flight per peer
+/// (flow control): the leader sends more only as the follower's
+/// [`Body::SnapshotResp`] acknowledges contiguous progress.
+const SNAPSHOT_WINDOW_CHUNKS: usize = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub term: Term,
@@ -219,6 +228,24 @@ pub struct Snapshot {
     pub data: Vec<u8>,
 }
 
+/// One piece of a snapshot being transferred to a lagging follower. The
+/// snapshot is identified by (`index`, `term`); `data` is the payload slice
+/// starting at byte `offset` of `total` payload bytes, at most
+/// [`SNAPSHOT_CHUNK_BYTES`] long. Every chunk repeats the membership so a
+/// chunk that arrives out of order can start (or supersede) the follower's
+/// partial copy on its own. An empty snapshot is one chunk with
+/// `total == 0` and empty `data`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotChunk {
+    pub index: Index,
+    pub term: Term,
+    /// Membership in effect at `index`.
+    pub membership: Membership,
+    pub offset: u64,
+    pub total: u64,
+    pub data: Vec<u8>,
+}
+
 /// State that must be durable before any message of the same [`Output`] is sent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardState {
@@ -260,14 +287,31 @@ pub enum Body {
     },
     /// On success `index` is the follower's match index; on failure it is a
     /// hint: the highest index that might still match the leader's log.
-    /// Also the reply to [`Body::Snapshot`].
     AppendResp {
         success: bool,
         index: Index,
     },
-    /// InstallSnapshot: sent instead of Append when the entries a follower
-    /// needs were compacted away.
-    Snapshot(Snapshot),
+    /// InstallSnapshot, one bounded piece at a time: sent instead of Append
+    /// when the entries a follower needs were compacted away. The follower
+    /// installs the snapshot only once every chunk has arrived, and
+    /// acknowledges progress with [`Body::SnapshotResp`].
+    SnapshotChunk(SnapshotChunk),
+    /// Acknowledges a snapshot transfer: `received` is the number of
+    /// contiguous payload bytes the follower holds for the snapshot at
+    /// (`index`, `term`), so the leader can advance its flow-control
+    /// window and resume from there after a drop. `gap` is true when the
+    /// chunk being answered arrived past a missing piece, so the leader
+    /// resumes from `received` at once instead of waiting for the resend
+    /// interval; a plain progress acknowledgement leaves the in-flight
+    /// window alone. `done` is true once the snapshot is installed (or
+    /// was already covered by the follower's commit index).
+    SnapshotResp {
+        index: Index,
+        term: Term,
+        received: u64,
+        gap: bool,
+        done: bool,
+    },
     /// Leadership check for ReadIndex: a voter that still follows this leader
     /// echoes `seq`.
     ReadProbe {
@@ -378,10 +422,12 @@ pub struct Node {
     votes: BTreeSet<NodeId>,
     next: BTreeMap<NodeId, Index>,
     matched: BTreeMap<NodeId, Index>,
-    /// Leader only: per peer, the (index, term) of the snapshot last sent
-    /// and the tick it was sent at, so an unacknowledged snapshot is not
-    /// sent again at every heartbeat (see `send_append`).
-    snap_sent: BTreeMap<NodeId, (Index, Term, u64)>,
+    /// Leader only: per peer, the snapshot transfer in flight (see
+    /// `send_snapshot`).
+    snap_sent: BTreeMap<NodeId, SnapTransfer>,
+    /// Follower only: a partially received snapshot. It is never visible
+    /// (not installed, not in `snap`) until every chunk has arrived.
+    snap_partial: Option<PartialSnapshot>,
     /// Monotonic tick count; only differences are used.
     ticks: u64,
     /// Check-quorum: peers heard from in the current period (leader only).
@@ -393,6 +439,40 @@ pub struct Node {
     read_acks: BTreeMap<NodeId, u64>,
     reads: VecDeque<(u64, u64, Index)>,
     out: Output,
+}
+
+/// Leader-side state of one peer's snapshot transfer.
+struct SnapTransfer {
+    index: Index,
+    term: Term,
+    /// Payload length of the snapshot being sent.
+    total: usize,
+    /// Contiguous bytes the follower has acknowledged.
+    acked: usize,
+    /// One past the last byte sent; `sent - acked` is the unacknowledged
+    /// window, bounded by `SNAPSHOT_WINDOW_CHUNKS` chunks.
+    sent: usize,
+    /// Tick of the last chunk sent, for the resend interval.
+    last_sent: u64,
+    /// The single empty chunk of an empty snapshot has been sent (`sent`
+    /// stays 0 for it, so it cannot record that).
+    sent_empty: bool,
+}
+
+/// Follower-side partial snapshot: the contiguous prefix received so far,
+/// plus a bounded number of out-of-order chunks waiting for their gap to
+/// fill. `leader_term` is the term of the leader sending it, so a chunk
+/// from a newer leader supersedes it whatever snapshot it carries, while
+/// a delayed chunk of an older snapshot from the same leader does not.
+struct PartialSnapshot {
+    index: Index,
+    term: Term,
+    membership: Membership,
+    total: usize,
+    leader_term: Term,
+    data: Vec<u8>,
+    pending: BTreeMap<u64, Vec<u8>>,
+    pending_bytes: usize,
 }
 
 impl Node {
@@ -439,6 +519,7 @@ impl Node {
             next: BTreeMap::new(),
             matched: BTreeMap::new(),
             snap_sent: BTreeMap::new(),
+            snap_partial: None,
             ticks: 0,
             active: BTreeSet::new(),
             quorum_elapsed: 0,
@@ -646,6 +727,9 @@ impl Node {
         if term > self.term {
             self.term = term;
             self.voted_for = None;
+            // A partial snapshot from the previous term's leader is stale;
+            // the new leader's chunks start a fresh transfer.
+            self.snap_partial = None;
         }
         self.role = Role::Follower;
         self.leader = leader;
@@ -678,6 +762,7 @@ impl Node {
     }
 
     fn start_election(&mut self) {
+        self.snap_partial = None;
         self.term += 1;
         self.voted_for = Some(self.cfg.id);
         self.role = Role::Candidate;
@@ -707,6 +792,7 @@ impl Node {
         self.next.clear();
         self.matched.clear();
         self.snap_sent.clear();
+        self.snap_partial = None;
         self.sync_progress();
         // A no-op entry of the new term lets earlier-term entries commit (§5.4.2).
         self.append_local(Vec::new(), None);
@@ -843,30 +929,7 @@ impl Node {
     fn send_append(&mut self, to: NodeId) {
         let prev_index = self.next[&to] - 1;
         if prev_index < self.snap.index {
-            // shortcut: the whole snapshot goes in one message (no chunking
-            // or flow control). Revisit with chunked, flow-controlled
-            // transfer once snapshots get large.
-            //
-            // Send at once when nothing is outstanding for this peer or the
-            // snapshot has advanced since the last send; otherwise suppress
-            // resends for one election timeout, so a lagging follower does
-            // not get the whole snapshot on every heartbeat. One election
-            // timeout bounds the delay after a dropped snapshot to the same
-            // order as the follower's own election timer, and needs no new
-            // configuration. The outstanding entry is cleared when the peer
-            // acknowledges at or past the snapshot index, when leadership
-            // is lost, and when the peer leaves the membership.
-            let resend_after = u64::from(self.cfg.election_ticks);
-            if let Some(&(index, term, sent_at)) = self.snap_sent.get(&to) {
-                if (index, term) == (self.snap.index, self.snap.term)
-                    && self.ticks.saturating_sub(sent_at) < resend_after
-                {
-                    return;
-                }
-            }
-            self.snap_sent
-                .insert(to, (self.snap.index, self.snap.term, self.ticks));
-            return self.send(to, self.term, Body::Snapshot(self.snap.clone()));
+            return self.send_snapshot(to);
         }
         let prev_term = self.term_at(prev_index).expect("next index within log");
         let start = (prev_index - self.snap.index) as usize;
@@ -878,6 +941,85 @@ impl Node {
             commit: self.commit,
         };
         self.send(to, self.term, body);
+    }
+
+    /// Send the next snapshot chunks to a peer whose next index was
+    /// compacted away, honouring the flow-control window: at most
+    /// `SNAPSHOT_WINDOW_CHUNKS` chunks unacknowledged per peer, each at
+    /// most `SNAPSHOT_CHUNK_BYTES` of payload. When everything sent is
+    /// still unacknowledged, resends are suppressed for one election
+    /// timeout (so a lagging follower does not get the snapshot again on
+    /// every heartbeat); after that interval the transfer resumes from
+    /// the last acknowledged byte, so a dropped chunk costs only the
+    /// unacknowledged window, never the acknowledged prefix. The
+    /// outstanding transfer is cleared when the peer acknowledges the
+    /// installed snapshot, when leadership is lost, and when the peer
+    /// leaves the membership.
+    fn send_snapshot(&mut self, to: NodeId) {
+        let total = self.snap.data.len();
+        let stale = self
+            .snap_sent
+            .get(&to)
+            .is_none_or(|t| (t.index, t.term, t.total) != (self.snap.index, self.snap.term, total));
+        if stale {
+            // A newer snapshot supersedes any transfer in flight.
+            self.snap_sent.insert(
+                to,
+                SnapTransfer {
+                    index: self.snap.index,
+                    term: self.snap.term,
+                    total,
+                    acked: 0,
+                    sent: 0,
+                    last_sent: self.ticks,
+                    sent_empty: false,
+                },
+            );
+        }
+        let window = SNAPSHOT_WINDOW_CHUNKS * SNAPSHOT_CHUNK_BYTES;
+        let t = self.snap_sent.get_mut(&to).expect("transfer just ensured");
+        if t.sent >= total && (total > 0 || t.sent_empty) || t.sent - t.acked >= window {
+            // Nothing new may go out until an acknowledgement arrives.
+            // After one election timeout without one, assume the
+            // unacknowledged chunks were dropped and resume from the
+            // acknowledged prefix.
+            let resend_after = u64::from(self.cfg.election_ticks);
+            if self.ticks.saturating_sub(t.last_sent) < resend_after {
+                return;
+            }
+            t.sent = t.acked;
+            t.sent_empty = false;
+        }
+        let mut chunks = Vec::new();
+        loop {
+            let t = self.snap_sent.get(&to).expect("transfer present");
+            let (offset, acked) = (t.sent, t.acked);
+            if offset >= total && !(total == 0 && offset == 0 && acked == 0 && chunks.is_empty()) {
+                break;
+            }
+            if offset - acked >= window {
+                break;
+            }
+            let end = total.min(offset + SNAPSHOT_CHUNK_BYTES);
+            chunks.push(SnapshotChunk {
+                index: self.snap.index,
+                term: self.snap.term,
+                membership: self.snap.membership.clone(),
+                offset: offset as u64,
+                total: total as u64,
+                data: self.snap.data[offset..end].to_vec(),
+            });
+            let t = self.snap_sent.get_mut(&to).expect("transfer present");
+            t.sent = end;
+            t.last_sent = self.ticks;
+            if total == 0 {
+                t.sent_empty = true;
+                break;
+            }
+        }
+        for chunk in chunks {
+            self.send(to, self.term, Body::SnapshotChunk(chunk));
+        }
     }
 
     fn maybe_commit(&mut self) {
@@ -956,13 +1098,17 @@ impl Node {
                 self.out.rejected += 1;
                 return;
             }
+            Body::SnapshotChunk(ref c) if !chunk_ok(m.term, c) => {
+                self.out.rejected += 1;
+                return;
+            }
             _ => {}
         }
 
         if m.term > self.term {
             let from_leader = matches!(
                 m.body,
-                Body::Append { .. } | Body::Snapshot(_) | Body::ReadProbe { .. }
+                Body::Append { .. } | Body::SnapshotChunk(_) | Body::ReadProbe { .. }
             );
             self.become_follower(m.term, from_leader.then_some(m.from));
         } else if m.term < self.term {
@@ -971,7 +1117,7 @@ impl Node {
                 Body::Vote { .. } => {
                     self.send(m.from, self.term, Body::VoteResp { granted: false })
                 }
-                Body::Append { .. } | Body::Snapshot(_) | Body::ReadProbe { .. } => {
+                Body::Append { .. } | Body::SnapshotChunk(_) | Body::ReadProbe { .. } => {
                     let body = Body::AppendResp {
                         success: false,
                         index: self.last_index(),
@@ -1019,7 +1165,18 @@ impl Node {
                     self.on_append_resp(m.from, success, index);
                 }
             }
-            Body::Snapshot(s) => self.on_snapshot(m.from, s),
+            Body::SnapshotChunk(c) => self.on_snapshot_chunk(m.from, m.term, c),
+            Body::SnapshotResp {
+                index,
+                term,
+                received,
+                gap,
+                done,
+            } => {
+                if self.role == Role::Leader {
+                    self.on_snapshot_resp(m.from, index, term, received, gap, done);
+                }
+            }
             Body::ReadProbe { seq } => {
                 if !self.follow(m.from) {
                     return;
@@ -1115,31 +1272,204 @@ impl Node {
         self.send(from, self.term, body);
     }
 
-    fn on_snapshot(&mut self, from: NodeId, s: Snapshot) {
+    fn on_snapshot_chunk(&mut self, from: NodeId, leader_term: Term, c: SnapshotChunk) {
         if !self.follow(from) {
             return;
         }
-        if s.index > self.commit {
-            if self.term_at(s.index) == Some(s.term) {
-                // Keep the matching suffix, including any configuration
-                // entries in it; the snapshot covers the rest.
-                self.log.drain(..(s.index - self.snap.index) as usize);
-                self.drop_covered_conf_history(s.index);
-            } else {
-                self.log.clear();
-                self.conf_history.clear();
-            }
-            self.commit = s.index;
-            self.applied = s.index;
-            self.snap = s;
-            self.sync_conf();
-            self.out.snapshot = Some(self.snap.clone());
+        let reply =
+            |node: &mut Self, index: Index, term: Term, received: u64, gap: bool, done: bool| {
+                node.send(
+                    from,
+                    node.term,
+                    Body::SnapshotResp {
+                        index,
+                        term,
+                        received,
+                        gap,
+                        done,
+                    },
+                );
+            };
+        if c.index <= self.commit {
+            // Already covered (installed earlier, or committed past it):
+            // tell the leader the transfer is done so it can move on to
+            // Append, e.g. when the final acknowledgement was dropped.
+            self.snap_partial = None;
+            return reply(self, c.index, c.term, c.total, false, true);
         }
-        let body = Body::AppendResp {
-            success: true,
-            index: self.commit,
+        // Decide whether this chunk starts/continues our partial copy or
+        // is a delayed piece of a superseded one.
+        if let Some(partial) = &self.snap_partial {
+            let same = (partial.index, partial.term) == (c.index, c.term);
+            if !same {
+                let supersedes = leader_term > partial.leader_term
+                    || (c.index, c.term) > (partial.index, partial.term);
+                if !supersedes {
+                    // Delayed chunk of an older snapshot from this leader:
+                    // report the newer partial's progress instead.
+                    let (index, term, received) =
+                        (partial.index, partial.term, partial.data.len() as u64);
+                    return reply(self, index, term, received, false, false);
+                }
+                self.snap_partial = None;
+            } else if partial.total as u64 != c.total || partial.membership != c.membership {
+                // Same snapshot identity, different shape: a broken peer.
+                self.out.rejected += 1;
+                return;
+            }
+        }
+        let partial = self.snap_partial.get_or_insert_with(|| PartialSnapshot {
+            index: c.index,
+            term: c.term,
+            membership: c.membership.clone(),
+            total: c.total as usize,
+            leader_term,
+            data: Vec::new(),
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+        });
+        partial.leader_term = leader_term;
+        let offset = c.offset as usize;
+        let received = partial.data.len();
+        let gap = offset > received;
+        if offset <= received {
+            // Contiguous (or overlapping a duplicate): keep only the new
+            // suffix, then drain any pending chunks the gap-fill unblocks.
+            let skip = received - offset;
+            if skip < c.data.len() {
+                partial.data.extend_from_slice(&c.data[skip..]);
+            }
+            while let Some(next) = partial.pending.remove(&(partial.data.len() as u64)) {
+                partial.pending_bytes -= next.len();
+                partial.data.extend_from_slice(&next);
+            }
+            // Pending chunks now fully covered by the prefix are dead.
+            let covered: Vec<u64> = partial
+                .pending
+                .iter()
+                .filter(|&(&o, d)| o as usize + d.len() <= partial.data.len())
+                .map(|(&o, _)| o)
+                .collect();
+            for o in covered {
+                if let Some(d) = partial.pending.remove(&o) {
+                    partial.pending_bytes -= d.len();
+                }
+            }
+        } else if !partial.pending.contains_key(&c.offset)
+            && partial.pending_bytes + c.data.len() <= SNAPSHOT_WINDOW_CHUNKS * SNAPSHOT_CHUNK_BYTES
+        {
+            // Out of order: buffer it, bounded by the leader's window, so
+            // a reordered chunk is not resent. Beyond the bound it is
+            // dropped and the acknowledgement below makes the leader
+            // resume from the contiguous prefix.
+            partial.pending_bytes += c.data.len();
+            partial.pending.insert(c.offset, c.data.clone());
+        }
+        let partial = self.snap_partial.as_ref().expect("partial present");
+        if partial.data.len() < partial.total {
+            // Partial snapshots are never installed or otherwise visible.
+            let (index, term, received) = (partial.index, partial.term, partial.data.len() as u64);
+            return reply(self, index, term, received, gap, false);
+        }
+        let partial = self.snap_partial.take().expect("partial present");
+        let snap = Snapshot {
+            index: partial.index,
+            term: partial.term,
+            membership: partial.membership,
+            data: partial.data,
         };
-        self.send(from, self.term, body);
+        let (index, term, total) = (snap.index, snap.term, snap.data.len() as u64);
+        self.install_snapshot(snap);
+        reply(self, index, term, total, false, true);
+    }
+
+    /// Install a complete snapshot newer than our commit index.
+    fn install_snapshot(&mut self, s: Snapshot) {
+        debug_assert!(s.index > self.commit);
+        if self.term_at(s.index) == Some(s.term) {
+            // Keep the matching suffix, including any configuration
+            // entries in it; the snapshot covers the rest.
+            self.log.drain(..(s.index - self.snap.index) as usize);
+            self.drop_covered_conf_history(s.index);
+        } else {
+            self.log.clear();
+            self.conf_history.clear();
+        }
+        self.commit = s.index;
+        self.applied = s.index;
+        self.snap = s;
+        self.sync_conf();
+        self.out.snapshot = Some(self.snap.clone());
+    }
+
+    fn on_snapshot_resp(
+        &mut self,
+        from: NodeId,
+        index: Index,
+        term: Term,
+        received: u64,
+        gap: bool,
+        done: bool,
+    ) {
+        // Replies from nodes that are no longer members are ignored.
+        let (Some(&matched), Some(&next)) = (self.matched.get(&from), self.next.get(&from)) else {
+            return;
+        };
+        if done {
+            if index > self.last_index() {
+                // A follower cannot hold a snapshot past our log.
+                self.out.rejected += 1;
+                return;
+            }
+            // A stale `done` for an older snapshot must not clear the
+            // transfer of a newer one still in flight.
+            if self
+                .snap_sent
+                .get(&from)
+                .is_none_or(|t| (t.index, t.term) == (index, term))
+            {
+                self.snap_sent.remove(&from);
+            }
+            if index > matched {
+                self.matched.insert(from, index);
+                self.maybe_commit();
+                if self.role != Role::Leader {
+                    return;
+                }
+            }
+            self.next.insert(from, next.max(index + 1));
+            if self.next[&from] <= self.last_index() {
+                self.send_append(from);
+            }
+            return;
+        }
+        let Some(t) = self.snap_sent.get_mut(&from) else {
+            return;
+        };
+        if (t.index, t.term) != (index, term) || received > t.total as u64 {
+            // Acknowledgement for a superseded transfer, or claiming more
+            // than the snapshot holds: ignore it; the resend interval
+            // recovers a live transfer.
+            return;
+        }
+        let received = received as usize;
+        let stale = received < t.acked;
+        if received > t.acked {
+            t.acked = received;
+        }
+        // The follower may hold bytes from an earlier transfer of the same
+        // snapshot that this transfer has not sent yet.
+        t.sent = t.sent.max(t.acked);
+        if gap && !stale {
+            // The follower is missing bytes we already sent (a chunk was
+            // dropped, or reordered past its buffer): rewind so the next
+            // send resumes exactly at the acknowledged prefix. Chunks the
+            // follower buffered out of order come back as duplicates and
+            // are trimmed there. A plain progress ack must not do this:
+            // the rest of the window is still in flight.
+            t.sent = t.acked;
+        }
+        self.send_snapshot(from);
     }
 
     fn on_append_resp(&mut self, from: NodeId, success: bool, index: Index) {
@@ -1192,6 +1522,25 @@ fn append_ok(term: Term, prev_index: Index, prev_term: Term, entries: &[Entry]) 
         (index, last_term) = (e.index, e.term);
         ok
     })
+}
+
+/// Shape check for a snapshot chunk from a peer: it names a real snapshot
+/// (index and term at least 1, term not above the message term), carries a
+/// valid membership, lies inside the declared total, and is at most
+/// [`SNAPSHOT_CHUNK_BYTES`] — except a complete single chunk, which is how
+/// a pre-chunking peer's whole snapshot decodes (see the wire module).
+/// Empty chunks are only the empty snapshot itself.
+fn chunk_ok(term: Term, c: &SnapshotChunk) -> bool {
+    let len = c.data.len() as u64;
+    c.index >= 1
+        && c.term >= 1
+        && c.term <= term
+        && c.membership.is_valid()
+        && c.offset.checked_add(len).is_some_and(|end| end <= c.total)
+        && usize::try_from(c.total).is_ok()
+        && usize::try_from(c.offset).is_ok()
+        && (len > 0 || c.total == 0)
+        && (c.data.len() <= SNAPSHOT_CHUNK_BYTES || (c.offset == 0 && len == c.total))
 }
 
 /// Derive the xorshift state from a user seed with splitmix64, so that
@@ -1587,6 +1936,18 @@ mod tests {
         ids.iter().copied().collect()
     }
 
+    /// The single chunk carrying a whole (small) snapshot.
+    fn chunk_body(snap: &Snapshot) -> Body {
+        Body::SnapshotChunk(SnapshotChunk {
+            index: snap.index,
+            term: snap.term,
+            membership: snap.membership.clone(),
+            offset: 0,
+            total: snap.data.len() as u64,
+            data: snap.data.clone(),
+        })
+    }
+
     #[test]
     fn compaction_and_install_snapshot() {
         let mut l = Node::new(cfg(1, 3));
@@ -1611,19 +1972,22 @@ mod tests {
         l.step(Input::Tick);
         let out = l.step(Input::Tick);
         let to3: Vec<_> = out.messages.iter().filter(|m| m.to == 3).collect();
-        assert_eq!(to3[0].body, Body::Snapshot(snap.clone()));
+        assert_eq!(to3[0].body, chunk_body(&snap.clone()));
 
         let mut f = Node::new(cfg(3, 3));
-        let out = f.step(msg(1, 3, 1, Body::Snapshot(snap.clone())));
+        let out = f.step(msg(1, 3, 1, chunk_body(&snap.clone())));
         assert_eq!(out.snapshot, Some(snap.clone()));
         assert!(out.apply.is_empty(), "state comes from the snapshot");
         assert_eq!((f.commit(), f.last_index(), f.leader()), (3, 3, Some(1)));
         let resp = out.messages[0].body.clone();
         assert_eq!(
             resp,
-            Body::AppendResp {
-                success: true,
-                index: 3
+            Body::SnapshotResp {
+                index: 3,
+                term: 1,
+                received: 3,
+                gap: false,
+                done: true
             }
         );
 
@@ -1682,7 +2046,7 @@ mod tests {
     #[test]
     fn snapshot_is_not_resent_on_every_heartbeat() {
         let (mut l, snap) = leader_with_snapshot();
-        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap)]);
         // Three more heartbeats (6 ticks, inside the 10-tick resend
         // interval): nothing at all goes to the lagging follower.
         for _ in 0..3 {
@@ -1693,10 +2057,7 @@ mod tests {
     #[test]
     fn dropped_snapshot_is_resent_after_the_resend_interval() {
         let (mut l, snap) = leader_with_snapshot();
-        assert_eq!(
-            heartbeat_bodies(&mut l, 3),
-            vec![Body::Snapshot(snap.clone())]
-        );
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap.clone())]);
         // The snapshot is dropped (no ack). Heartbeats at +2/+4/+6/+8
         // ticks stay silent; the one at +10 ticks (one election timeout,
         // the resend interval) sends it again, so liveness does not
@@ -1704,13 +2065,13 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(heartbeat_bodies(&mut l, 3), vec![]);
         }
-        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap)]);
     }
 
     #[test]
     fn snapshot_ack_resumes_append_and_stops_snapshots() {
         let (mut l, snap) = leader_with_snapshot();
-        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap)]);
         // Follower 3 installs it and acks index 3: the leader immediately
         // continues with the entries after the snapshot.
         let out = ack(&mut l, 3, 3);
@@ -1733,7 +2094,7 @@ mod tests {
     #[test]
     fn advanced_snapshot_is_sent_without_waiting_for_the_interval() {
         let (mut l, snap) = leader_with_snapshot();
-        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(snap)]);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap)]);
         // Compact further (index 4 is committed and applied) well inside
         // the resend interval: the newer snapshot goes out at once instead
         // of waiting for the interval of the superseded one.
@@ -1745,16 +2106,13 @@ mod tests {
             .snapshot
             .expect("newer snapshot");
         assert_eq!(newer.index, 4);
-        assert_eq!(heartbeat_bodies(&mut l, 3), vec![Body::Snapshot(newer)]);
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&newer)]);
     }
 
     #[test]
     fn removed_peer_gets_a_fresh_snapshot_when_it_rejoins() {
         let (mut l, snap) = leader_with_snapshot();
-        assert_eq!(
-            heartbeat_bodies(&mut l, 3),
-            vec![Body::Snapshot(snap.clone())]
-        );
+        assert_eq!(heartbeat_bodies(&mut l, 3), vec![chunk_body(&snap.clone())]);
         // Remove 3 (conf entry 5, committed by 2's ack), then re-add it as
         // a learner (conf entry 6). Removal must clear the outstanding
         // snapshot state for 3.
@@ -1776,7 +2134,330 @@ mod tests {
         };
         let out = l.step(msg(3, 1, l.term(), body));
         let bodies: Vec<_> = out.messages.into_iter().map(|m| m.body).collect();
-        assert_eq!(bodies, vec![Body::Snapshot(snap)]);
+        assert_eq!(bodies, vec![chunk_body(&snap)]);
+    }
+
+    /// Leader 1 of 3 compacted to a snapshot at index 3 whose payload is
+    /// `len` patterned bytes; follower 3 has acked nothing.
+    fn leader_with_large_snapshot(len: usize) -> (Node, Snapshot) {
+        let mut l = Node::new(cfg(1, 3));
+        elect(&mut l);
+        for _ in 0..3 {
+            l.step(Input::Propose(b"x".to_vec()));
+        }
+        ack(&mut l, 2, 4);
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let snap = l
+            .step(Input::Compact { index: 3, data })
+            .snapshot
+            .expect("snapshot");
+        (l, snap)
+    }
+
+    fn chunks_of(bodies: &[Body]) -> Vec<SnapshotChunk> {
+        bodies
+            .iter()
+            .map(|b| match b {
+                Body::SnapshotChunk(c) => c.clone(),
+                b => panic!("expected SnapshotChunk, got {b:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_transfer_is_chunked_flow_controlled_and_resumes() {
+        let total = SNAPSHOT_CHUNK_BYTES * 6 + 123;
+        let (mut l, snap) = leader_with_large_snapshot(total);
+        let mut f = Node::new(cfg(3, 3));
+        let mut sent_offsets: Vec<u64> = Vec::new();
+
+        // First heartbeat: exactly one window of chunks, each within the
+        // bound — a single whole-snapshot message fails both assertions.
+        let first = chunks_of(&heartbeat_bodies(&mut l, 3));
+        assert_eq!(first.len(), SNAPSHOT_WINDOW_CHUNKS);
+        for (i, c) in first.iter().enumerate() {
+            assert!(c.data.len() <= SNAPSHOT_CHUNK_BYTES, "chunk {i} oversized");
+            assert_eq!(c.offset, (i * SNAPSHOT_CHUNK_BYTES) as u64);
+            assert_eq!(c.total, total as u64);
+        }
+        sent_offsets.extend(first.iter().map(|c| c.offset));
+
+        // Deliver chunk 0: partial progress is acked, nothing installs.
+        let out = f.step(msg(1, 3, 1, Body::SnapshotChunk(first[0].clone())));
+        assert_eq!(
+            (f.snapshot(), f.commit()),
+            (None, 0),
+            "partial is invisible"
+        );
+        let resp = out.messages[0].body.clone();
+        assert_eq!(
+            resp,
+            Body::SnapshotResp {
+                index: 3,
+                term: 1,
+                received: SNAPSHOT_CHUNK_BYTES as u64,
+                gap: false,
+                done: false
+            }
+        );
+        // The ack refills the window with exactly one new chunk; the
+        // in-flight chunks are not resent.
+        let out = l.step(msg(3, 1, 1, resp));
+        let refill = chunks_of(
+            &out.messages
+                .iter()
+                .filter(|m| m.to == 3)
+                .map(|m| m.body.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            refill.iter().map(|c| c.offset).collect::<Vec<_>>(),
+            vec![(SNAPSHOT_WINDOW_CHUNKS * SNAPSHOT_CHUNK_BYTES) as u64]
+        );
+        sent_offsets.extend(refill.iter().map(|c| c.offset));
+
+        // Chunk 2 arrives before chunk 1 (reorder; chunk 1 is dropped
+        // for now): the follower buffers it, acks the contiguous prefix
+        // with `gap`, and still installs nothing.
+        let out = f.step(msg(1, 3, 1, Body::SnapshotChunk(first[2].clone())));
+        assert_eq!((f.snapshot(), f.commit()), (None, 0));
+        let resp = out.messages[0].body.clone();
+        assert_eq!(
+            resp,
+            Body::SnapshotResp {
+                index: 3,
+                term: 1,
+                received: SNAPSHOT_CHUNK_BYTES as u64,
+                gap: true,
+                done: false
+            }
+        );
+        // The gap ack resumes from the acknowledged prefix: chunk 0 is
+        // never resent, the missing chunk 1 goes out again.
+        let out = l.step(msg(3, 1, 1, resp));
+        let resumed = chunks_of(
+            &out.messages
+                .iter()
+                .filter(|m| m.to == 3)
+                .map(|m| m.body.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            resumed.first().map(|c| c.offset),
+            Some(SNAPSHOT_CHUNK_BYTES as u64)
+        );
+        assert!(resumed
+            .iter()
+            .all(|c| c.offset >= SNAPSHOT_CHUNK_BYTES as u64));
+        sent_offsets.extend(resumed.iter().map(|c| c.offset));
+
+        // Pump the rest with faults: batches reversed (reorder) and the
+        // chunk at offset 5 chunks dropped on its first delivery. The
+        // transfer must still complete with the exact payload.
+        let mut to_follower: Vec<Body> = resumed.into_iter().map(Body::SnapshotChunk).collect();
+        to_follower.extend(refill.into_iter().map(Body::SnapshotChunk));
+        to_follower.extend(first[1..].iter().cloned().map(Body::SnapshotChunk));
+        let drop_offset = (5 * SNAPSHOT_CHUNK_BYTES) as u64;
+        let mut dropped = false;
+        for _ in 0..100 {
+            if f.snapshot().is_some() {
+                break;
+            }
+            to_follower.reverse();
+            let mut to_leader = Vec::new();
+            for body in to_follower.drain(..) {
+                if let Body::SnapshotChunk(c) = &body {
+                    assert!(c.data.len() <= SNAPSHOT_CHUNK_BYTES);
+                    if c.offset == drop_offset && !dropped {
+                        dropped = true;
+                        continue;
+                    }
+                }
+                let out = f.step(msg(1, 3, 1, body));
+                to_leader.extend(out.messages.into_iter().map(|m| m.body));
+            }
+            for body in to_leader {
+                let out = l.step(msg(3, 1, 1, body));
+                for m in out.messages.into_iter().filter(|m| m.to == 3) {
+                    if let Body::SnapshotChunk(c) = &m.body {
+                        sent_offsets.push(c.offset);
+                    }
+                    to_follower.push(m.body);
+                }
+            }
+            // Heartbeats also drive the resend interval if an ack was
+            // the thing dropped.
+            for body in heartbeat_bodies(&mut l, 3) {
+                if let Body::SnapshotChunk(c) = &body {
+                    sent_offsets.push(c.offset);
+                }
+                to_follower.push(body);
+            }
+        }
+        assert!(dropped, "the drop fault never fired");
+        assert_eq!(f.snapshot(), Some(&snap));
+        assert_eq!(f.commit(), 3);
+        assert!(
+            sent_offsets.len() > 7,
+            "transfer was not chunked: {sent_offsets:?}"
+        );
+    }
+
+    #[test]
+    fn newer_snapshot_supersedes_a_partial_and_delayed_chunks_are_ignored() {
+        let membership = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: BTreeSet::new(),
+            new_voters: None,
+        };
+        let chunk = |index: Index, offset: u64, total: u64, byte: u8| {
+            Body::SnapshotChunk(SnapshotChunk {
+                index,
+                term: 1,
+                membership: membership.clone(),
+                offset,
+                total,
+                data: vec![byte; SNAPSHOT_CHUNK_BYTES],
+            })
+        };
+        let mut f = Node::new(cfg(3, 3));
+        // First half of the snapshot at index 3, then the first half of a
+        // newer one at index 4 from the same leader: the partial is
+        // replaced, not merged.
+        f.step(msg(
+            1,
+            3,
+            1,
+            chunk(3, 0, (2 * SNAPSHOT_CHUNK_BYTES) as u64, 3),
+        ));
+        f.step(msg(
+            1,
+            3,
+            1,
+            chunk(4, 0, (2 * SNAPSHOT_CHUNK_BYTES) as u64, 4),
+        ));
+        // A delayed second half of the older snapshot must not complete
+        // (or corrupt) the newer partial.
+        let out = f.step(msg(
+            1,
+            3,
+            1,
+            chunk(
+                3,
+                SNAPSHOT_CHUNK_BYTES as u64,
+                (2 * SNAPSHOT_CHUNK_BYTES) as u64,
+                3,
+            ),
+        ));
+        assert_eq!((f.snapshot(), f.commit()), (None, 0));
+        assert_eq!(
+            out.messages[0].body,
+            Body::SnapshotResp {
+                index: 4,
+                term: 1,
+                received: SNAPSHOT_CHUNK_BYTES as u64,
+                gap: false,
+                done: false
+            }
+        );
+        // The newer snapshot's second half installs exactly its payload.
+        let out = f.step(msg(
+            1,
+            3,
+            1,
+            chunk(
+                4,
+                SNAPSHOT_CHUNK_BYTES as u64,
+                (2 * SNAPSHOT_CHUNK_BYTES) as u64,
+                4,
+            ),
+        ));
+        let installed = out.snapshot.expect("installed");
+        assert_eq!(installed.index, 4);
+        assert!(installed.data.iter().all(|&b| b == 4));
+    }
+
+    #[test]
+    fn malformed_snapshot_chunks_are_rejected() {
+        let membership = Membership {
+            voters: voters(&[1, 2, 3]),
+            learners: BTreeSet::new(),
+            new_voters: None,
+        };
+        let base = SnapshotChunk {
+            index: 3,
+            term: 1,
+            membership: membership.clone(),
+            offset: 0,
+            total: 10,
+            data: vec![1; 10],
+        };
+        let cases: Vec<(&str, SnapshotChunk)> = vec![
+            (
+                "index 0",
+                SnapshotChunk {
+                    index: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "term 0",
+                SnapshotChunk {
+                    term: 0,
+                    ..base.clone()
+                },
+            ),
+            (
+                "term above message term",
+                SnapshotChunk {
+                    term: 9,
+                    ..base.clone()
+                },
+            ),
+            (
+                "past the total",
+                SnapshotChunk {
+                    offset: 5,
+                    ..base.clone()
+                },
+            ),
+            (
+                "offset overflow",
+                SnapshotChunk {
+                    offset: u64::MAX,
+                    ..base.clone()
+                },
+            ),
+            (
+                "empty chunk of a non-empty snapshot",
+                SnapshotChunk {
+                    data: vec![],
+                    ..base.clone()
+                },
+            ),
+            (
+                "oversized non-complete chunk",
+                SnapshotChunk {
+                    total: (2 * SNAPSHOT_CHUNK_BYTES) as u64,
+                    data: vec![1; SNAPSHOT_CHUNK_BYTES + 1],
+                    ..base.clone()
+                },
+            ),
+            (
+                "invalid membership",
+                SnapshotChunk {
+                    membership: Membership::default(),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, c) in cases {
+            let mut f = Node::new(cfg(3, 3));
+            let out = f.step(msg(1, 3, 1, Body::SnapshotChunk(c)));
+            assert_eq!(out.rejected, 1, "{name}");
+            assert!(out.messages.is_empty() && out.snapshot.is_none(), "{name}");
+            assert_eq!((f.term(), f.commit()), (0, 0), "{name}");
+        }
     }
 
     #[test]
@@ -1793,11 +2474,11 @@ mod tests {
             data: vec![],
         };
         let mut n = restore(cfg(1, 3), HardState::default(), log.clone());
-        n.step(msg(2, 1, 1, Body::Snapshot(snap(1))));
+        n.step(msg(2, 1, 1, chunk_body(&snap(1))));
         assert_eq!((n.log(), n.commit()), (&[e(1, 3)][..], 2));
 
         let mut n = restore(cfg(1, 3), HardState::default(), log.clone());
-        n.step(msg(2, 1, 2, Body::Snapshot(snap(2))));
+        n.step(msg(2, 1, 2, chunk_body(&snap(2))));
         assert_eq!((n.log().len(), n.last_index(), n.commit()), (0, 2, 2));
 
         // A snapshot at or below the commit index changes nothing.
@@ -1809,13 +2490,16 @@ mod tests {
             commit: 3,
         };
         n.step(msg(2, 1, 1, append));
-        let out = n.step(msg(2, 1, 1, Body::Snapshot(snap(1))));
+        let out = n.step(msg(2, 1, 1, chunk_body(&snap(1))));
         assert_eq!((out.snapshot, n.log().len()), (None, 3));
         assert_eq!(
             out.messages[0].body,
-            Body::AppendResp {
-                success: true,
-                index: 3
+            Body::SnapshotResp {
+                index: 2,
+                term: 1,
+                received: 0,
+                gap: false,
+                done: true
             }
         );
     }
@@ -2568,7 +3252,7 @@ mod tests {
                 entries: vec![e(term, 2)],
                 commit: 2,
             },
-            Body::Snapshot(snap),
+            chunk_body(&snap),
             Body::ReadProbe { seq: 1 },
         ];
         for body in bodies {

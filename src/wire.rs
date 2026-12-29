@@ -5,12 +5,18 @@
 //!
 //! Version 2 adds the joint voter set to the membership encoding (a flag
 //! byte after the learners, then the new voter set when the flag is 1).
-//! Encoding always writes version 2. Decoding accepts version 1 as well,
-//! reading its memberships as non-joint, so a node can be upgraded before
-//! its peers; a version 1 peer rejects version 2 messages with
-//! [`DecodeError::BadVersion`] instead of misreading them. Joint
-//! configurations must therefore only be proposed once every voter runs a
-//! version 2 build.
+//! Version 3 chunks snapshot transfer: tag 6 carries one
+//! [`SnapshotChunk`](crate::SnapshotChunk) (offset and total after the
+//! membership) instead of the whole snapshot, and tag 9 is its
+//! acknowledgement. Encoding always writes version 3. Decoding accepts
+//! versions 1 and 2 as well, reading version 1 memberships as non-joint
+//! and a version 1/2 whole snapshot as a single complete chunk, so a
+//! node can be upgraded before its peers; an older peer rejects version
+//! 3 messages with [`DecodeError::BadVersion`] instead of misreading
+//! them. Joint configurations must therefore only be proposed once every
+//! voter runs a version 2 build, and a lagging follower only receives a
+//! snapshot once it runs a version 3 build (or the leader runs an older
+//! one).
 //! [`Message::decode`] never panics and never allocates more than the input
 //! length justifies: every count is checked against the bytes that remain.
 //! Decoding is not canonical about ordering: unsorted member ids are
@@ -19,13 +25,14 @@
 //! learners overlapping a voter set, a joint new set equal to the old set)
 //! are rejected with [`DecodeError::BadMembership`].
 
-use crate::{Body, Entry, Index, Membership, Message, NodeId, Snapshot, Term};
+use crate::{Body, Entry, Index, Membership, Message, NodeId, SnapshotChunk, Term};
 use std::collections::BTreeSet;
 use std::fmt;
 
 /// Current wire format version, the first byte of every message. Messages
-/// are encoded at this version; [`Message::decode`] also accepts version 1.
-pub const VERSION: u8 = 2;
+/// are encoded at this version; [`Message::decode`] also accepts
+/// versions 1 and 2.
+pub const VERSION: u8 = 3;
 
 /// Why [`Message::decode`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +72,7 @@ const VOTE_RESP: u8 = 3;
 const APPEND: u8 = 4;
 const APPEND_RESP: u8 = 5;
 const SNAPSHOT: u8 = 6;
+const SNAPSHOT_RESP: u8 = 9;
 const READ_PROBE: u8 = 7;
 const READ_PROBE_RESP: u8 = 8;
 
@@ -121,12 +129,28 @@ impl Message {
                 w.push(*success as u8);
                 put_u64(&mut w, *index);
             }
-            Body::Snapshot(s) => {
+            Body::SnapshotChunk(c) => {
                 w.push(SNAPSHOT);
-                put_u64(&mut w, s.index);
-                put_u64(&mut w, s.term);
-                put_membership(&mut w, &s.membership);
-                put_bytes(&mut w, &s.data);
+                put_u64(&mut w, c.index);
+                put_u64(&mut w, c.term);
+                put_membership(&mut w, &c.membership);
+                put_u64(&mut w, c.offset);
+                put_u64(&mut w, c.total);
+                put_bytes(&mut w, &c.data);
+            }
+            Body::SnapshotResp {
+                index,
+                term,
+                received,
+                gap,
+                done,
+            } => {
+                w.push(SNAPSHOT_RESP);
+                put_u64(&mut w, *index);
+                put_u64(&mut w, *term);
+                put_u64(&mut w, *received);
+                w.push(*gap as u8);
+                w.push(*done as u8);
             }
             Body::ReadProbe { seq } => {
                 w.push(READ_PROBE);
@@ -145,7 +169,7 @@ impl Message {
     pub fn decode(bytes: &[u8]) -> Result<Message, DecodeError> {
         let mut r = Reader { bytes, version: 0 };
         let v = r.u8()?;
-        if v != 1 && v != VERSION {
+        if !(1..=VERSION).contains(&v) {
             return Err(DecodeError::BadVersion(v));
         }
         r.version = v;
@@ -183,12 +207,40 @@ impl Message {
                 success: r.flag()?,
                 index: r.u64()?,
             },
-            SNAPSHOT => Body::Snapshot(Snapshot {
+            SNAPSHOT => {
+                let index = r.u64()?;
+                let term = r.u64()?;
+                let membership = r.membership()?;
+                if r.version >= 3 {
+                    Body::SnapshotChunk(SnapshotChunk {
+                        index,
+                        term,
+                        membership,
+                        offset: r.u64()?,
+                        total: r.u64()?,
+                        data: r.bytes()?,
+                    })
+                } else {
+                    // Versions 1/2 sent the whole snapshot in one message;
+                    // it is a single complete chunk.
+                    let data = r.bytes()?;
+                    Body::SnapshotChunk(SnapshotChunk {
+                        index,
+                        term,
+                        membership,
+                        offset: 0,
+                        total: data.len() as u64,
+                        data,
+                    })
+                }
+            }
+            SNAPSHOT_RESP if r.version >= 3 => Body::SnapshotResp {
                 index: r.u64()?,
                 term: r.u64()?,
-                membership: r.membership()?,
-                data: r.bytes()?,
-            }),
+                received: r.u64()?,
+                gap: r.flag()?,
+                done: r.flag()?,
+            },
             READ_PROBE => Body::ReadProbe { seq: r.u64()? },
             READ_PROBE_RESP => Body::ReadProbeResp { seq: r.u64()? },
             t => return Err(DecodeError::BadTag(t)),
@@ -257,7 +309,7 @@ fn put_entry(w: &mut Vec<u8>, e: &Entry) {
 
 struct Reader<'a> {
     bytes: &'a [u8],
-    /// Wire version of the message being decoded (1 or [`VERSION`]).
+    /// Wire version of the message being decoded (1 to [`VERSION`]).
     version: u8,
 }
 
