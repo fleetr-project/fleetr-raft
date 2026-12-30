@@ -8,15 +8,17 @@
 //! Version 3 chunks snapshot transfer: tag 6 carries one
 //! [`SnapshotChunk`](crate::SnapshotChunk) (offset and total after the
 //! membership) instead of the whole snapshot, and tag 9 is its
-//! acknowledgement. Encoding always writes version 3. Decoding accepts
-//! versions 1 and 2 as well, reading version 1 memberships as non-joint
+//! acknowledgement. Version 4 adds tag 10, the leadership-transfer
+//! TimeoutNow. Encoding always writes version 4. Decoding accepts
+//! versions 1 to 3 as well, reading version 1 memberships as non-joint
 //! and a version 1/2 whole snapshot as a single complete chunk, so a
 //! node can be upgraded before its peers; an older peer rejects version
 //! 3 messages with [`DecodeError::BadVersion`] instead of misreading
 //! them. Joint configurations must therefore only be proposed once every
-//! voter runs a version 2 build, and a lagging follower only receives a
+//! voter runs a version 2 build, a lagging follower only receives a
 //! snapshot once it runs a version 3 build (or the leader runs an older
-//! one).
+//! one), and leadership must only be transferred to a voter running a
+//! version 4 build.
 //! [`Message::decode`] never panics and never allocates more than the input
 //! length justifies: every count is checked against the bytes that remain.
 //! Decoding is not canonical about ordering: unsorted member ids are
@@ -31,8 +33,8 @@ use std::fmt;
 
 /// Current wire format version, the first byte of every message. Messages
 /// are encoded at this version; [`Message::decode`] also accepts
-/// versions 1 and 2.
-pub const VERSION: u8 = 3;
+/// versions 1 to 3.
+pub const VERSION: u8 = 4;
 
 /// Why [`Message::decode`] refused its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,7 @@ const SNAPSHOT: u8 = 6;
 const SNAPSHOT_RESP: u8 = 9;
 const READ_PROBE: u8 = 7;
 const READ_PROBE_RESP: u8 = 8;
+const TIMEOUT_NOW: u8 = 10;
 
 impl Message {
     /// Encode as `VERSION` followed by the message fields.
@@ -160,6 +163,9 @@ impl Message {
                 w.push(READ_PROBE_RESP);
                 put_u64(&mut w, *seq);
             }
+            Body::TimeoutNow => {
+                w.push(TIMEOUT_NOW);
+            }
         }
         w
     }
@@ -241,6 +247,7 @@ impl Message {
                 gap: r.flag()?,
                 done: r.flag()?,
             },
+            TIMEOUT_NOW if r.version >= 4 => Body::TimeoutNow,
             READ_PROBE => Body::ReadProbe { seq: r.u64()? },
             READ_PROBE_RESP => Body::ReadProbeResp { seq: r.u64()? },
             t => return Err(DecodeError::BadTag(t)),

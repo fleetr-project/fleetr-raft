@@ -107,6 +107,7 @@ fn every_body() -> Vec<Message> {
         }),
         msg(Body::ReadProbe { seq: 42 }),
         msg(Body::ReadProbeResp { seq: 43 }),
+        msg(Body::TimeoutNow),
     ]
 }
 
@@ -355,6 +356,7 @@ fn wire_round_trips_simulated_traffic() {
                 Body::SnapshotResp { .. } => "snapshot_resp",
                 Body::ReadProbe { .. } => "read_probe",
                 Body::ReadProbeResp { .. } => "read_probe_resp",
+                Body::TimeoutNow => "timeout_now",
             });
             // Node 4 is only a membership-change target: it has no Node here.
             if m.to as usize > nodes.len() || Some(m.to) == cut_off || Some(m.from) == cut_off {
@@ -527,7 +529,7 @@ fn wire_layout_is_stable() {
             data: vec![0xAA, 0xBB],
         }),
     );
-    const HEAD: &str = "03 0000000000000001 0000000000000002 0000000000000003";
+    const HEAD: &str = "04 0000000000000001 0000000000000002 0000000000000003";
     // Membership ends voters, learners, joint flag, and the new voter set
     // when joint.
     let append_hex = format!(
@@ -545,6 +547,17 @@ fn wire_layout_is_stable() {
     assert_eq!(Message::decode(&hex(&append_hex)), Ok(append.clone()));
     assert_eq!(snapshot.encode(), hex(&snapshot_hex));
     assert_eq!(Message::decode(&hex(&snapshot_hex)), Ok(snapshot.clone()));
+
+    // Version 3 (pre-TimeoutNow) bytes of the same messages still decode.
+    const HEAD_V3: &str = "03 0000000000000001 0000000000000002 0000000000000003";
+    let append_v3 = append_hex.replacen(HEAD, HEAD_V3, 1);
+    assert_eq!(Message::decode(&hex(&append_v3)), Ok(append.clone()));
+    // Tag 10 did not exist before version 4.
+    let timeout_v3 = format!("{HEAD_V3} 0a");
+    assert_eq!(
+        Message::decode(&hex(&timeout_v3)),
+        Err(DecodeError::BadTag(10))
+    );
 
     // Older versions still decode: version 2 sent the whole snapshot in
     // one message (read here as a single complete chunk), and version 1
@@ -611,6 +624,7 @@ fn wire_layout_is_stable() {
         ),
         (Body::ReadProbe { seq: 0x66 }, "07 0000000000000066"),
         (Body::ReadProbeResp { seq: 0x77 }, "08 0000000000000077"),
+        (Body::TimeoutNow, "0a"),
     ];
     for (body, tail) in fixed {
         let m = msg_at(1, 2, 3, body);
@@ -621,8 +635,8 @@ fn wire_layout_is_stable() {
 
     // Tag byte of every body, at offset 25 (version + three u64).
     let tags: Vec<u8> = every_body().iter().map(|m| m.encode()[25]).collect();
-    assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 9, 9, 7, 8]);
-    assert_eq!(WIRE_VERSION, 3);
+    assert_eq!(tags, [0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6, 9, 9, 7, 8, 10]);
+    assert_eq!(WIRE_VERSION, 4);
 }
 
 fn msg_at(from: NodeId, to: NodeId, term: u64, body: Body) -> Message {
