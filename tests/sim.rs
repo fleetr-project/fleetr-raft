@@ -28,9 +28,12 @@
 //! replacing all three voters with three different hosts mid-partition and
 //! shrinking/growing by more than one voter at a time.
 //!
-//! shortcut: the harness crashes a node only between handled inputs, so an
-//! [`Output`] is persisted atomically; torn writes are not modeled. Revisit
-//! with on-disk persistence.
+//! Crashes include torn writes: half of them land mid-persist, so only a
+//! prefix of the last [`Output`]'s persist batch (snapshot, hard state,
+//! entries, in host-contract order) reaches the disk and the partial tail
+//! record is discarded on recovery. Earlier batches are durable. This is
+//! the harness's `torn` fault; [`Host`] opts in by remembering its last
+//! batch and the disk as it was before it.
 
 use fleetr_raft::{
     ConfChange, Config, Entry, HardState, Index, Input, Membership, Message, Node, NodeId, Output,
@@ -54,6 +57,7 @@ struct Stats {
     snapshots_installed: usize,
     reads_served: usize,
     conf_changes: usize,
+    torn_crashes: usize,
 }
 
 /// Global view shared by all hosts of one run.
@@ -102,6 +106,50 @@ impl Disk {
     }
 }
 
+/// One record of a persist batch, in the order `process` applies them.
+#[derive(Clone)]
+enum PersistRecord {
+    Snapshot(Snapshot),
+    HardState(HardState),
+    Entry(Entry),
+}
+
+impl PersistRecord {
+    /// Framed on-disk size; only relative sizes matter, since the harness
+    /// draws the surviving byte prefix uniformly over the batch.
+    fn len(&self) -> usize {
+        fn membership_len(m: &Membership) -> usize {
+            8 * (m.voters.len() + m.learners.len() + m.new_voters.as_ref().map_or(0, |v| v.len()))
+        }
+        match self {
+            PersistRecord::Snapshot(s) => 24 + membership_len(&s.membership) + s.data.len(),
+            PersistRecord::HardState(_) => 16,
+            PersistRecord::Entry(e) => {
+                24 + e.data.len() + e.conf.as_ref().map_or(0, membership_len)
+            }
+        }
+    }
+
+    fn apply(&self, disk: &mut Disk) {
+        match self {
+            PersistRecord::Snapshot(s) => {
+                if disk.get(s.index).map(|e| e.term) == Some(s.term) {
+                    let keep = (s.index - disk.base()) as usize;
+                    disk.log.drain(..keep);
+                } else {
+                    disk.log.clear();
+                }
+                disk.snap = Some(s.clone());
+            }
+            PersistRecord::HardState(hs) => disk.hs = *hs,
+            PersistRecord::Entry(e) => {
+                disk.log.truncate((e.index - disk.base() - 1) as usize);
+                disk.log.push(e.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Cmd {
     Propose(u64),
@@ -115,6 +163,10 @@ enum Cmd {
 struct Host {
     raft: Node,
     disk: Disk,
+    /// Disk before the last handled input's persist batch, and that batch:
+    /// a torn-write crash replays only a prefix of the batch onto it.
+    pre_batch: Disk,
+    last_batch: Vec<PersistRecord>,
     /// Harness index; the Raft id is `idx + 1`.
     idx: usize,
     voters: Vec<NodeId>,
@@ -155,6 +207,8 @@ impl Host {
         }
         Host {
             raft,
+            pre_batch: disk.clone(),
+            last_batch: Vec::new(),
             disk,
             idx,
             voters,
@@ -195,6 +249,8 @@ impl Host {
                 out.rejected
             ));
         }
+        self.pre_batch = self.disk.clone();
+        let mut batch = Vec::new();
         if let Some(s) = out.snapshot {
             let image = c.image(&s);
             if image.len() as Index != s.index || image[..] != c.committed[..image.len()] {
@@ -203,27 +259,22 @@ impl Host {
                     s.index
                 ));
             }
-            let disk = &mut self.disk;
-            if disk.get(s.index).map(|e| e.term) == Some(s.term) {
-                let keep = (s.index - disk.base()) as usize;
-                disk.log.drain(..keep);
-            } else {
-                disk.log.clear();
-            }
-            disk.snap = Some(s);
+            batch.push(PersistRecord::Snapshot(s));
+            batch.last().expect("just pushed").apply(&mut self.disk);
             if image.len() > c.applied[self.idx].len() {
                 c.applied[self.idx] = image;
                 c.stats.snapshots_installed += 1;
             }
         }
         if let Some(hs) = out.hard_state {
-            self.disk.hs = hs;
+            batch.push(PersistRecord::HardState(hs));
+            batch.last().expect("just pushed").apply(&mut self.disk);
         }
         for e in out.persist {
-            let disk = &mut self.disk;
-            disk.log.truncate((e.index - disk.base() - 1) as usize);
-            disk.log.push(e);
+            batch.push(PersistRecord::Entry(e));
+            batch.last().expect("just pushed").apply(&mut self.disk);
         }
+        self.last_batch = batch;
         for e in out.apply {
             if e.index != c.applied[self.idx].len() as Index + 1 {
                 c.fail(format!("node {id} applied {} out of order", e.index));
@@ -307,6 +358,29 @@ impl sim::Node for Host {
             self.chk.clone(),
         )
     }
+
+    fn last_persist_record_lens(&self) -> Vec<usize> {
+        self.last_batch.iter().map(PersistRecord::len).collect()
+    }
+
+    fn recover_torn(&self, tear: sim::TornWrite) -> Self {
+        // Only the whole records of the surviving prefix replay onto the
+        // pre-batch disk; the partial tail record is discarded, as length
+        // framing with a checksum would discard it on a real disk.
+        let mut disk = self.pre_batch.clone();
+        let keep = tear.keep_records.min(self.last_batch.len());
+        for record in &self.last_batch[..keep] {
+            record.apply(&mut disk);
+        }
+        Host::start(
+            self.idx,
+            self.voters.clone(),
+            self.seed,
+            self.lives + 1,
+            disk,
+            self.chk.clone(),
+        )
+    }
 }
 
 /// A Raft cluster on the harness plus the run's global checks and workload.
@@ -356,6 +430,8 @@ impl Cluster {
     fn chaos(voters: u64) -> sim::Faults {
         sim::Faults {
             restart: 250,
+            // Half of crashes land mid-persist (see the module docs).
+            torn: 500,
             max_down: (voters as usize + 2) / 2,
             ..sim::Faults::CHAOS
         }
@@ -638,6 +714,7 @@ fn run_seed(seed: u64, steps: u64) -> Result<Stats, String> {
     c.converge(2000)?;
     let mut stats = c.stats();
     stats.committed = c.chk.borrow().committed.len();
+    stats.torn_crashes = c.sim.stats().torn_crashes as usize;
     Ok(stats)
 }
 
@@ -650,6 +727,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
                 t.snapshots_installed += s.snapshots_installed;
                 t.reads_served += s.reads_served;
                 t.conf_changes += s.conf_changes;
+                t.torn_crashes += s.torn_crashes;
             }
             Err(e) => panic!("seed {seed}: {e}"),
         }
@@ -664,6 +742,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
     );
     assert!(t.reads_served > n * 10, "too few reads: {t:?}");
     assert!(t.conf_changes > n, "too few membership changes: {t:?}");
+    assert!(t.torn_crashes > 0, "no torn-write crash happened: {t:?}");
 }
 
 /// One joint-consensus churn scenario on a pool of 6 hosts, under message
@@ -687,6 +766,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
 fn run_churn_seed(seed: u64) -> Result<Stats, String> {
     let faults = sim::Faults {
         restart: 250,
+        torn: 500,
         max_down: 1,
         partition: 0,
         heal: 0,
@@ -752,8 +832,13 @@ fn run_churn_seed(seed: u64) -> Result<Stats, String> {
     if c.committed_membership().is_some_and(|m| m.is_joint()) {
         return Err("joint entry committed without a majority of the new set".into());
     }
-    if c.committed() != before {
-        return Err("entries committed past an uncommittable joint entry".into());
+    // Entries may still commit in the joint entry's place: it has not
+    // committed, so a leader whose log lacks it may overwrite it and
+    // commit data instead. What must not happen is the joint entry
+    // itself committing (checked above) or the committed prefix
+    // changing.
+    if !c.committed().starts_with(&before) {
+        return Err("committed prefix lost while joint entry uncommittable".into());
     }
     c.sim.heal();
     c.drive_until(
@@ -878,6 +963,7 @@ fn chaos_exercises_every_harness_fault() {
             && st.reordered > 0
             && st.partitions > 0
             && st.crashes > 0
+            && st.torn_crashes > 0
             && st.restarts > 0,
         "{st:?}"
     );
@@ -992,4 +1078,70 @@ fn deposed_leader_steps_down_and_serves_no_stale_read() {
         );
     }
     assert!(stale_reads > 0, "scenario never produced two leaders");
+}
+
+#[test]
+fn torn_recovery_replays_only_the_surviving_prefix() {
+    use sim::Node as _;
+    let chk = Rc::new(RefCell::new(Checker::default()));
+    chk.borrow_mut().images.push(Vec::new());
+    let mut h = Host::start(0, vec![1, 2, 3], 0, 0, Disk::default(), chk.clone());
+    let entry = |index| Entry {
+        term: 1,
+        index,
+        data: vec![index as u8],
+        conf: None,
+    };
+    let out = Output {
+        snapshot: Some(Snapshot {
+            index: 0,
+            term: 0,
+            membership: Membership::default(),
+            data: 0u64.to_be_bytes().to_vec(),
+        }),
+        hard_state: Some(HardState {
+            term: 1,
+            voted_for: Some(2),
+        }),
+        persist: vec![entry(1), entry(2)],
+        ..Output::default()
+    };
+    h.process(out, &mut chk.borrow_mut());
+    // Snapshot, hard state, then entries: host-contract order.
+    assert_eq!(h.last_persist_record_lens().len(), 4);
+    assert!(h.last_persist_record_lens().iter().all(|&len| len > 0));
+
+    // Nothing survived: the pre-batch disk comes back untouched.
+    let torn = h.recover_torn(sim::TornWrite {
+        keep_records: 0,
+        partial_bytes: 3,
+    });
+    assert!(torn.disk.snap.is_none());
+    assert_eq!(torn.disk.hs, HardState::default());
+    assert!(torn.disk.log.is_empty());
+
+    // Snapshot and hard state survived; the first entry is the partial
+    // tail and is discarded, so no entry is on disk.
+    let torn = h.recover_torn(sim::TornWrite {
+        keep_records: 2,
+        partial_bytes: 3,
+    });
+    assert_eq!(torn.disk.snap.as_ref().map(|s| s.index), Some(0));
+    assert_eq!(torn.disk.hs.voted_for, Some(2));
+    assert!(torn.disk.log.is_empty());
+
+    // One entry survived whole; the second is discarded.
+    let torn = h.recover_torn(sim::TornWrite {
+        keep_records: 3,
+        partial_bytes: 3,
+    });
+    assert_eq!(torn.disk.log, vec![entry(1)]);
+
+    // The whole batch survived: same disk as a clean crash.
+    let torn = h.recover_torn(sim::TornWrite {
+        keep_records: 4,
+        partial_bytes: 0,
+    });
+    assert_eq!(torn.disk.log, vec![entry(1), entry(2)]);
+    assert_eq!(torn.disk.hs, h.disk.hs);
 }
