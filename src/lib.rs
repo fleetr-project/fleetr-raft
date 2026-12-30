@@ -463,6 +463,12 @@ pub struct Node {
     voted_for: Option<NodeId>,
     role: Role,
     leader: Option<NodeId>,
+    /// The leader followed in this term before pre-vote cleared `leader`.
+    /// Only used to authenticate a same-term `Body::TimeoutNow` that races
+    /// the target's election timeout: the transfer is legitimate even
+    /// though the target has already become a PreCandidate. Cleared on
+    /// any leader contact, term change, or election.
+    followed_leader: Option<NodeId>,
     /// Compacted prefix; index 0 means none.
     snap: Snapshot,
     /// Entries `snap.index + 1 ..`.
@@ -574,6 +580,7 @@ impl Node {
             voted_for: hs.voted_for,
             role: Role::Follower,
             leader: None,
+            followed_leader: None,
             commit: snap.index,
             applied: snap.index,
             snap,
@@ -818,6 +825,7 @@ impl Node {
         }
         self.role = Role::Follower;
         self.leader = leader;
+        self.followed_leader = None;
         self.votes.clear();
         self.snap_sent.clear();
         if self.transfer_to.take().is_some() && self.out.transfer.is_none() {
@@ -833,6 +841,12 @@ impl Node {
     /// bumping the term, so a partitioned node cannot disrupt the cluster.
     fn start_pre_vote(&mut self) {
         self.role = Role::PreCandidate;
+        // Remember whom we followed in this term (a repeat pre-vote keeps
+        // the original): a TimeoutNow from that leader racing this
+        // timeout is still a legitimate transfer, not a rejection.
+        if self.leader.is_some() {
+            self.followed_leader = self.leader;
+        }
         self.leader = None;
         self.reset_timer();
         self.votes = BTreeSet::from([self.cfg.id]);
@@ -855,6 +869,7 @@ impl Node {
         self.voted_for = Some(self.cfg.id);
         self.role = Role::Candidate;
         self.leader = None;
+        self.followed_leader = None;
         self.reset_timer();
         self.votes = BTreeSet::from([self.cfg.id]);
         if self.has_quorum(&self.votes) {
@@ -1356,10 +1371,22 @@ impl Node {
                 // Campaign at once, skipping pre-vote, but only on the
                 // word of the leader we follow in this term: a TimeoutNow
                 // from anyone else (or while we lead this term ourselves)
-                // is not a transfer, it is a broken or stale peer. The
-                // election itself is still decided by votes, so a target
-                // whose log is behind cannot win on this alone.
-                if self.role == Role::Follower && self.leader == Some(m.from) && self.is_voter() {
+                // is not a transfer, it is a broken or stale peer. A
+                // PreCandidate that followed the sender in this term
+                // counts too: its election timeout racing the transfer
+                // must not turn a legitimate TimeoutNow into a rejection
+                // after the old leader has already stepped down. A
+                // Candidate or Leader in the same term rejects it; a
+                // duplicate from an earlier term is stale and dropped
+                // above without counting as rejected. The election itself
+                // is still decided by votes, so a target whose log is
+                // behind cannot win on this alone.
+                let from_followed = match self.role {
+                    Role::Follower => self.leader == Some(m.from),
+                    Role::PreCandidate => self.followed_leader == Some(m.from),
+                    Role::Candidate | Role::Leader => false,
+                };
+                if from_followed && self.is_voter() {
                     self.start_election();
                 } else {
                     self.out.rejected += 1;
@@ -1381,6 +1408,7 @@ impl Node {
             self.become_follower(self.term, Some(leader));
         } else {
             self.leader = Some(leader);
+            self.followed_leader = None;
             self.reset_timer();
         }
         true
