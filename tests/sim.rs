@@ -21,8 +21,8 @@
 //! safety plus [`Cluster::converge`], which heals all faults and requires every
 //! member to apply every entry that was ever applied anywhere.
 //!
-//! The workload mixes proposals, log compaction, ReadIndex reads (also at
-//! stale leaders) and single-server membership changes over a pool of two more
+//! The workload mixes proposals, log compaction, leadership transfers,
+//! ReadIndex reads (also at stale leaders) and single-server membership changes over a pool of two more
 //! nodes than the initial voters. A separate seeded scenario
 //! (`joint_churn_holds_across_seeds`) drives joint-consensus changes:
 //! replacing all three voters with three different hosts mid-partition and
@@ -37,7 +37,7 @@
 
 use fleetr_raft::{
     ConfChange, Config, Entry, HardState, Index, Input, Membership, Message, Node, NodeId, Output,
-    Role, Snapshot, Term,
+    Role, Snapshot, Term, TransferOutcome,
 };
 use fleetr_sim as sim;
 use std::cell::RefCell;
@@ -49,6 +49,7 @@ const PROPOSE: u32 = 300;
 const COMPACT: u32 = 10;
 const READ: u32 = 100;
 const CONF: u32 = 10;
+const TRANSFER: u32 = 10;
 
 /// What a run exercised, to guard against vacuous passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +59,7 @@ struct Stats {
     reads_served: usize,
     conf_changes: usize,
     torn_crashes: usize,
+    transfers_sent: usize,
 }
 
 /// Global view shared by all hosts of one run.
@@ -157,6 +159,8 @@ enum Cmd {
     Compact,
     ReadIndex(u64),
     Conf(ConfChange),
+    /// Ask the leader to hand leadership to this voter.
+    Transfer(NodeId),
 }
 
 /// One Raft node plus what its host persists.
@@ -306,6 +310,9 @@ impl Host {
                 c.stats.reads_served += 1;
             }
         }
+        if out.transfer == Some(TransferOutcome::Sent) {
+            c.stats.transfers_sent += 1;
+        }
         out.messages
     }
 }
@@ -338,6 +345,7 @@ impl sim::Node for Host {
                 Input::ReadIndex(ctx)
             }
             sim::Input::Command(Cmd::Conf(cc)) => Input::ProposeConf(cc),
+            sim::Input::Command(Cmd::Transfer(to)) => Input::TransferLeadership { to },
         };
         let was_leader = self.raft.role() == Role::Leader;
         let out = self.raft.step(input);
@@ -534,6 +542,26 @@ impl Cluster {
                 self.command(l, Cmd::Conf(cc))?;
             }
         }
+        if self.sim.rng().chance(TRANSFER) {
+            if let Some(l) = self.leader() {
+                // Hand leadership to a random other voter; the core
+                // refuses if it is not one, and waits for it to catch up
+                // if it is behind.
+                let voters: Vec<NodeId> = self
+                    .node(l)
+                    .expect("live")
+                    .membership()
+                    .voters
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != l)
+                    .collect();
+                if !voters.is_empty() {
+                    let to = voters[self.sim.rng().below(voters.len() as u64) as usize];
+                    self.command(l, Cmd::Transfer(to))?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -728,6 +756,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
                 t.reads_served += s.reads_served;
                 t.conf_changes += s.conf_changes;
                 t.torn_crashes += s.torn_crashes;
+                t.transfers_sent += s.transfers_sent;
             }
             Err(e) => panic!("seed {seed}: {e}"),
         }
@@ -743,6 +772,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u64) {
     assert!(t.reads_served > n * 10, "too few reads: {t:?}");
     assert!(t.conf_changes > n, "too few membership changes: {t:?}");
     assert!(t.torn_crashes > 0, "no torn-write crash happened: {t:?}");
+    assert!(t.transfers_sent > 0, "no leadership transfer sent: {t:?}");
 }
 
 /// One joint-consensus churn scenario on a pool of 6 hosts, under message

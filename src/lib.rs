@@ -10,7 +10,10 @@
 //! Implemented: leader election with pre-vote, check-quorum (a leader that
 //! has not heard from a quorum within an election timeout steps down), log
 //! replication, snapshots with log compaction and InstallSnapshot, ReadIndex
-//! reads, learners, and membership change: single-server changes and joint
+//! reads, learners, leadership transfer ([`Input::TransferLeadership`]:
+//! the leader brings a voter up to date, tells it to campaign at once with
+//! a TimeoutNow message, and steps down), and membership change:
+//! single-server changes and joint
 //! consensus, where entering a joint (old + new voter set) configuration and
 //! then finalizing it replaces the whole voter set. While joint, every
 //! quorum (election, commit, check-quorum, ReadIndex) requires a majority
@@ -320,6 +323,11 @@ pub enum Body {
     ReadProbeResp {
         seq: u64,
     },
+    /// Leadership transfer (thesis §3.10): the leader sends this to a
+    /// caught-up voter, which campaigns immediately instead of waiting
+    /// out its election timeout. The sender steps down as it sends, so
+    /// the target's election is not split by the old leader.
+    TimeoutNow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +339,22 @@ pub enum Input {
     /// Request a linearizable read; `ctx` is the host's id for it and comes
     /// back in [`Output::reads`].
     ReadIndex(u64),
+    /// Hand leadership to voter `to` (thesis §3.10). Only the leader can
+    /// transfer, only to another voter of every voter set (a learner, a
+    /// non-member, or — while joint — a voter of only one set is refused;
+    /// see [`TransferRefusal`]). If the target's log is behind, the
+    /// transfer waits: the leader replicates to it and refuses new
+    /// proposals and configuration changes meanwhile, so the target can
+    /// finish catching up, then sends [`Body::TimeoutNow`] and steps
+    /// down. A target that does not catch up within one election timeout
+    /// expires the transfer ([`TransferOutcome::Expired`]) and proposals
+    /// resume, so a dead or partitioned target cannot wedge the cluster.
+    /// The outcome of the request — and of a waiting transfer when it
+    /// completes, expires, or is cancelled — is reported in
+    /// [`Output::transfer`].
+    TransferLeadership {
+        to: NodeId,
+    },
     /// The host's state machine image at `index`, which must not exceed the
     /// index the node has emitted for apply. Log entries up to `index` are
     /// discarded.
@@ -349,6 +373,43 @@ pub struct ReadState {
     pub index: Option<Index>,
 }
 
+/// Why an [`Input::TransferLeadership`] request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferRefusal {
+    /// This node is not the leader.
+    NotLeader,
+    /// The target is this node itself.
+    SelfTransfer,
+    /// The target is not a voter of every voter set: a learner, a
+    /// non-member, or, in a joint configuration, a voter of only the
+    /// old or only the new set.
+    NotVoter,
+    /// Another transfer is already waiting for its target to catch up.
+    AlreadyInProgress,
+}
+
+/// Outcome of an [`Input::TransferLeadership`], reported in
+/// [`Output::transfer`] on the step that decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferOutcome {
+    /// [`Body::TimeoutNow`] was sent to the target and this node stepped
+    /// down; the target should campaign as soon as it arrives.
+    Sent,
+    /// The target is behind; the transfer completes (and reports
+    /// [`TransferOutcome::Sent`] on that step) once it catches up, or
+    /// expires after one election timeout.
+    WaitingForCatchUp,
+    /// The target did not catch up within one election timeout; the
+    /// transfer is abandoned and this node keeps leading.
+    Expired,
+    /// A waiting transfer was abandoned because this node stopped
+    /// leading, or the target stopped being a voter, before the target
+    /// caught up.
+    Cancelled,
+    /// The request was refused; nothing changed.
+    Refused(TransferRefusal),
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub hard_state: Option<HardState>,
@@ -363,6 +424,10 @@ pub struct Output {
     /// apply to the current membership).
     pub proposed: Option<Index>,
     pub reads: Vec<ReadState>,
+    /// Outcome of an [`Input::TransferLeadership`]: set on the step that
+    /// accepts, refuses, completes, expires, or cancels a transfer, and
+    /// `None` on every other step.
+    pub transfer: Option<TransferOutcome>,
     /// Peer messages dropped because they were malformed or violated the
     /// protocol (for example an `Append` with non-contiguous entries, or a
     /// second leader in our term while we lead). Always 0 among correct peers.
@@ -438,6 +503,9 @@ pub struct Node {
     read_seq: u64,
     read_acks: BTreeMap<NodeId, u64>,
     reads: VecDeque<(u64, u64, Index)>,
+    /// Leader only: a transfer waiting for its target to catch up, as
+    /// (target, tick deadline). Proposals are refused while this is set.
+    transfer_to: Option<(NodeId, u64)>,
     out: Output,
 }
 
@@ -526,6 +594,7 @@ impl Node {
             read_seq: 0,
             read_acks: BTreeMap::new(),
             reads: VecDeque::new(),
+            transfer_to: None,
             out: Output::default(),
         };
         n.conf_history = n
@@ -586,13 +655,17 @@ impl Node {
             Input::Tick => self.tick(),
             Input::Message(m) => self.on_message(m),
             Input::Propose(data) => {
-                if self.role == Role::Leader {
+                // While a transfer waits for its target to catch up, new
+                // entries would move the finish line; refuse them (the
+                // transfer expires within one election timeout).
+                if self.role == Role::Leader && self.transfer_to.is_none() {
                     self.out.proposed = Some(self.append_local(data, None));
                     self.broadcast_append();
                     self.maybe_commit();
                 }
             }
             Input::ProposeConf(cc) => self.propose_conf(cc),
+            Input::TransferLeadership { to } => self.transfer_leadership(to),
             Input::ReadIndex(ctx) => self.read_index(ctx),
             Input::Compact { index, data } => self.compact(index, data),
         }
@@ -700,6 +773,18 @@ impl Node {
         self.ticks = self.ticks.saturating_add(1);
         self.elapsed = self.elapsed.saturating_add(1);
         if self.role == Role::Leader {
+            if let Some((to, deadline)) = self.transfer_to {
+                if !self.is_transfer_target(to) {
+                    self.transfer_to = None;
+                    self.out.transfer = Some(TransferOutcome::Cancelled);
+                } else if self.ticks >= deadline {
+                    // The target did not catch up in time (dead or
+                    // partitioned): keep leading and accept proposals
+                    // again instead of wedging on it.
+                    self.transfer_to = None;
+                    self.out.transfer = Some(TransferOutcome::Expired);
+                }
+            }
             self.quorum_elapsed += 1;
             if self.quorum_elapsed >= self.cfg.election_ticks {
                 // Check-quorum: without recent contact from a majority we may
@@ -735,6 +820,9 @@ impl Node {
         self.leader = leader;
         self.votes.clear();
         self.snap_sent.clear();
+        if self.transfer_to.take().is_some() && self.out.transfer.is_none() {
+            self.out.transfer = Some(TransferOutcome::Cancelled);
+        }
         for (_, ctx, _) in std::mem::take(&mut self.reads) {
             self.out.reads.push(ReadState { ctx, index: None });
         }
@@ -841,6 +929,7 @@ impl Node {
         // entry of its own term: otherwise two leaders could each commit a
         // different single-server change (Ongaro, raft-dev 2015).
         let ready = self.role == Role::Leader
+            && self.transfer_to.is_none()
             && self.conf_index <= self.commit
             && self.term_at(self.commit) == Some(self.term);
         let Some(m) = self.conf.apply(cc).filter(|_| ready) else {
@@ -850,6 +939,76 @@ impl Node {
         self.sync_progress();
         self.broadcast_append();
         self.maybe_commit();
+    }
+
+    /// True if `to` may receive leadership: a voter of the old set and,
+    /// while joint, of the new set too, so the target can lead under
+    /// either configuration the cluster may settle on.
+    fn is_transfer_target(&self, to: NodeId) -> bool {
+        self.conf.voters.contains(&to)
+            && self
+                .conf
+                .new_voters
+                .as_ref()
+                .is_none_or(|v| v.contains(&to))
+    }
+
+    fn transfer_leadership(&mut self, to: NodeId) {
+        let refusal = if self.role != Role::Leader {
+            Some(TransferRefusal::NotLeader)
+        } else if to == self.cfg.id {
+            Some(TransferRefusal::SelfTransfer)
+        } else if !self.is_transfer_target(to) {
+            Some(TransferRefusal::NotVoter)
+        } else if self.transfer_to.is_some() {
+            Some(TransferRefusal::AlreadyInProgress)
+        } else {
+            None
+        };
+        if let Some(r) = refusal {
+            self.out.transfer = Some(TransferOutcome::Refused(r));
+            return;
+        }
+        if self.matched.get(&to).copied().unwrap_or(0) >= self.last_index() {
+            self.send_timeout_now(to);
+        } else {
+            // Bring the target up to date first (thesis §3.10): replicate
+            // now, refuse new proposals meanwhile (see `step`), and send
+            // TimeoutNow from the acknowledgement that catches it up.
+            let deadline = self.ticks + u64::from(self.cfg.election_ticks);
+            self.transfer_to = Some((to, deadline));
+            self.out.transfer = Some(TransferOutcome::WaitingForCatchUp);
+            self.send_append(to);
+        }
+    }
+
+    /// Send TimeoutNow to a caught-up target and step down, so this node
+    /// neither re-wins nor splits the target's election: it follows the
+    /// target (rejecting other pre-votes for one election timeout) and
+    /// its own election timer restarts. If the message is lost or the
+    /// target is dead, the remaining voters' ordinary election timeouts
+    /// still elect a leader.
+    fn send_timeout_now(&mut self, to: NodeId) {
+        self.transfer_to = None;
+        self.send(to, self.term, Body::TimeoutNow);
+        self.become_follower(self.term, Some(to));
+        self.out.transfer = Some(TransferOutcome::Sent);
+    }
+
+    /// Complete a waiting transfer whose target just caught up. Called
+    /// after replication acknowledgements; a no-op otherwise.
+    fn maybe_finish_transfer(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        if let Some((to, _)) = self.transfer_to {
+            if !self.is_transfer_target(to) {
+                self.transfer_to = None;
+                self.out.transfer = Some(TransferOutcome::Cancelled);
+            } else if self.matched.get(&to).copied().unwrap_or(0) >= self.last_index() {
+                self.send_timeout_now(to);
+            }
+        }
     }
 
     fn compact(&mut self, index: Index, data: Vec<u8>) {
@@ -1108,7 +1267,10 @@ impl Node {
         if m.term > self.term {
             let from_leader = matches!(
                 m.body,
-                Body::Append { .. } | Body::SnapshotChunk(_) | Body::ReadProbe { .. }
+                Body::Append { .. }
+                    | Body::SnapshotChunk(_)
+                    | Body::ReadProbe { .. }
+                    | Body::TimeoutNow
             );
             self.become_follower(m.term, from_leader.then_some(m.from));
         } else if m.term < self.term {
@@ -1188,6 +1350,19 @@ impl Node {
                     let s = self.read_acks.entry(m.from).or_default();
                     *s = (*s).max(seq);
                     self.release_reads();
+                }
+            }
+            Body::TimeoutNow => {
+                // Campaign at once, skipping pre-vote, but only on the
+                // word of the leader we follow in this term: a TimeoutNow
+                // from anyone else (or while we lead this term ourselves)
+                // is not a transfer, it is a broken or stale peer. The
+                // election itself is still decided by votes, so a target
+                // whose log is behind cannot win on this alone.
+                if self.role == Role::Follower && self.leader == Some(m.from) && self.is_voter() {
+                    self.start_election();
+                } else {
+                    self.out.rejected += 1;
                 }
             }
             Body::PreVote { .. } | Body::PreVoteResp { .. } => unreachable!(),
@@ -1449,6 +1624,7 @@ impl Node {
             if self.next[&from] <= self.last_index() {
                 self.send_append(from);
             }
+            self.maybe_finish_transfer();
             return;
         }
         let Some(t) = self.snap_sent.get_mut(&from) else {
@@ -1515,6 +1691,7 @@ impl Node {
             if self.next[&from] <= self.last_index() {
                 self.send_append(from);
             }
+            self.maybe_finish_transfer();
         } else {
             // Stale rejections can only move next down to matched + 1.
             let n = next.min(index.saturating_add(1)).max(matched + 1);
