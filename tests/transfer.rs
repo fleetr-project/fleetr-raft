@@ -20,6 +20,8 @@ struct Cluster {
     cut: Option<NodeId>,
     /// Every transfer outcome any node reported, in order.
     outcomes: Vec<TransferOutcome>,
+    /// Total messages any node counted as rejected.
+    rejected: u32,
 }
 
 impl Cluster {
@@ -41,6 +43,7 @@ impl Cluster {
             queue: VecDeque::new(),
             cut: None,
             outcomes: Vec::new(),
+            rejected: 0,
         }
     }
 
@@ -60,6 +63,7 @@ impl Cluster {
         if let Some(t) = out.transfer {
             self.outcomes.push(t);
         }
+        self.rejected += out.rejected;
         self.queue.extend(out.messages.iter().cloned());
         out
     }
@@ -326,4 +330,96 @@ fn timeout_now_from_a_non_leader_is_rejected() {
     assert_eq!(out.rejected, 1);
     assert_eq!(c.node(target).role(), Role::Follower);
     assert_eq!(c.node(target).term(), term);
+
+    // Neighbouring states, same term: a Leader rejects a TimeoutNow
+    // from a follower, and a Candidate rejects one from the old leader.
+    // A duplicate carrying the earlier term is stale, not rejected.
+    let timeout_now = |from, to, term| {
+        Input::Message(Message {
+            from,
+            to,
+            term,
+            body: Body::TimeoutNow,
+        })
+    };
+    let out = c.feed(leader, timeout_now(target, leader, term));
+    assert_eq!(out.rejected, 1, "leader in the same term");
+    assert_eq!(c.node(leader).role(), Role::Leader);
+
+    let out = c.feed(target, timeout_now(leader, target, term));
+    assert_eq!(out.rejected, 0, "follower following the sender");
+    assert_eq!(c.node(target).role(), Role::Candidate);
+    assert_eq!(c.node(target).term(), term + 1);
+    let out = c.feed(target, timeout_now(leader, target, term));
+    assert_eq!(out.rejected, 0, "duplicate from an earlier term is stale");
+    assert_eq!(c.node(target).role(), Role::Candidate);
+    let out = c.feed(target, timeout_now(leader, target, term + 1));
+    assert_eq!(out.rejected, 1, "candidate in the same term");
+    assert_eq!(c.node(target).role(), Role::Candidate);
+    assert_eq!(c.node(target).term(), term + 1);
+}
+
+#[test]
+fn timeout_now_to_a_precandidate_target_still_campaigns() {
+    // Regression: the target's election timeout fires (partitioned, so
+    // it becomes PreCandidate in the leader's term) just before the
+    // leader transfers to it. The old leader steps down on sending, so
+    // the target must campaign on receipt, not count the legitimate
+    // TimeoutNow as rejected.
+    let mut c = Cluster::new(3);
+    let leader = c.elect_and_commit();
+    let target = c.follower(leader);
+    let other = (1..=3).find(|&id| id != leader && id != target).unwrap();
+    c.tick_until(50, "target caught up", |c| {
+        c.node(target).last_index() == c.node(leader).last_index()
+    });
+    c.deliver();
+    let term = c.node(leader).term();
+
+    // Partition the target and tick only it until it pre-votes; the
+    // leader does not tick, so it still leads and knows the target is
+    // caught up.
+    c.cut = Some(target);
+    for _ in 0..100 {
+        if c.node(target).role() == Role::PreCandidate {
+            break;
+        }
+        c.feed(target, Input::Tick);
+    }
+    assert_eq!(c.node(target).role(), Role::PreCandidate);
+    assert_eq!(c.node(target).term(), term, "pre-vote keeps the term");
+    assert_eq!(c.node(leader).role(), Role::Leader);
+    c.queue.clear(); // the partition dropped the pre-vote requests
+    c.cut = None;
+
+    // A TimeoutNow from a non-leader is still rejected while
+    // PreCandidate; only the followed leader's word counts.
+    let rejected_before = c.rejected;
+    let out = c.feed(
+        target,
+        Input::Message(Message {
+            from: other,
+            to: target,
+            term,
+            body: Body::TimeoutNow,
+        }),
+    );
+    assert_eq!(out.rejected, 1);
+    assert_eq!(c.node(target).role(), Role::PreCandidate);
+
+    let out = c.feed(leader, Input::TransferLeadership { to: target });
+    assert_eq!(out.transfer, Some(TransferOutcome::Sent));
+    assert_eq!(
+        c.node(leader).role(),
+        Role::Follower,
+        "old leader steps down"
+    );
+
+    // Delivery alone (no ticks) makes the PreCandidate target leader,
+    // with no further rejection.
+    c.deliver();
+    assert_eq!(c.node(target).role(), Role::Leader);
+    assert_eq!(c.node(target).term(), term + 1);
+    assert_eq!(c.leader(), Some(target));
+    assert_eq!(c.rejected, rejected_before + 1, "only the forged one");
 }
