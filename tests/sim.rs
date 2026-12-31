@@ -35,13 +35,14 @@
 //! the harness's `torn` fault; [`Host`] opts in by remembering its last
 //! batch and the disk as it was before it.
 
-use fleetr_raft::{
-    ConfChange, Config, Entry, HardState, Index, Input, Membership, Message, Node, NodeId, Output,
-    Role, Snapshot, Term, TransferOutcome,
-};
+#[allow(dead_code)]
+mod common;
+
+use common::{Checker, Cluster, Cmd, Disk, Host, Stats};
+use fleetr_raft::{ConfChange, Entry, HardState, Membership, NodeId, Output, Role, Snapshot};
 use fleetr_sim as sim;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// Workload rates in permille per step (`COMPACT` per live node per step).
@@ -51,382 +52,20 @@ const READ: u32 = 100;
 const CONF: u32 = 10;
 const TRANSFER: u32 = 10;
 
-/// What a run exercised, to guard against vacuous passes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Stats {
-    committed: usize,
-    snapshots_installed: usize,
-    reads_served: usize,
-    conf_changes: usize,
-    torn_crashes: usize,
-    transfers_sent: usize,
+/// The random workload and convergence helpers only this crate uses,
+/// layered on the shared [`Cluster`] driving helpers.
+trait SimWorkload {
+    fn quiet(voters: u64, seed: u64) -> Cluster;
+    fn chaos(voters: u64) -> sim::Faults;
+    fn step(&mut self) -> Result<(), String>;
+    fn workload(&mut self) -> Result<(), String>;
+    fn random_conf_change(&mut self, leader: NodeId) -> ConfChange;
+    fn converge(&mut self, max_steps: u64) -> Result<(), String>;
 }
 
-/// Global view shared by all hosts of one run.
-#[derive(Default)]
-struct Checker {
-    /// Each node's state machine (by harness index): every entry it applied,
-    /// rebuilt from a snapshot image after restart or install.
-    applied: Vec<Vec<Entry>>,
-    /// Snapshot images; a snapshot's `data` is an index into this table.
-    images: Vec<Vec<Entry>>,
-    /// First entry ever applied at each index, by any node.
-    committed: Vec<Entry>,
-    leaders: BTreeMap<Term, NodeId>,
-    /// Pending reads: ctx -> number of entries committed when issued.
-    reads: BTreeMap<u64, usize>,
-    stats: Stats,
-    /// First violation seen.
-    error: Option<String>,
-}
-
-impl Checker {
-    fn image(&self, s: &Snapshot) -> Vec<Entry> {
-        let i = u64::from_be_bytes(s.data[..].try_into().expect("image id"));
-        self.images[i as usize].clone()
-    }
-    fn fail(&mut self, e: String) {
-        self.error.get_or_insert(e);
-    }
-}
-
-#[derive(Clone, Default)]
-struct Disk {
-    hs: HardState,
-    snap: Option<Snapshot>,
-    /// Entries after `snap`.
-    log: Vec<Entry>,
-}
-
-impl Disk {
-    fn base(&self) -> Index {
-        self.snap.as_ref().map_or(0, |s| s.index)
-    }
-    fn get(&self, i: Index) -> Option<&Entry> {
-        let k = i.checked_sub(self.base() + 1)?;
-        self.log.get(k as usize)
-    }
-}
-
-/// One record of a persist batch, in the order `process` applies them.
-#[derive(Clone)]
-enum PersistRecord {
-    Snapshot(Snapshot),
-    HardState(HardState),
-    Entry(Entry),
-}
-
-impl PersistRecord {
-    /// Framed on-disk size; only relative sizes matter, since the harness
-    /// draws the surviving byte prefix uniformly over the batch.
-    fn len(&self) -> usize {
-        fn membership_len(m: &Membership) -> usize {
-            8 * (m.voters.len() + m.learners.len() + m.new_voters.as_ref().map_or(0, |v| v.len()))
-        }
-        match self {
-            PersistRecord::Snapshot(s) => 24 + membership_len(&s.membership) + s.data.len(),
-            PersistRecord::HardState(_) => 16,
-            PersistRecord::Entry(e) => {
-                24 + e.data.len() + e.conf.as_ref().map_or(0, membership_len)
-            }
-        }
-    }
-
-    fn apply(&self, disk: &mut Disk) {
-        match self {
-            PersistRecord::Snapshot(s) => {
-                if disk.get(s.index).map(|e| e.term) == Some(s.term) {
-                    let keep = (s.index - disk.base()) as usize;
-                    disk.log.drain(..keep);
-                } else {
-                    disk.log.clear();
-                }
-                disk.snap = Some(s.clone());
-            }
-            PersistRecord::HardState(hs) => disk.hs = *hs,
-            PersistRecord::Entry(e) => {
-                disk.log.truncate((e.index - disk.base() - 1) as usize);
-                disk.log.push(e.clone());
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum Cmd {
-    Propose(u64),
-    /// Snapshot the state machine at its applied index.
-    Compact,
-    ReadIndex(u64),
-    Conf(ConfChange),
-    /// Ask the leader to hand leadership to this voter.
-    Transfer(NodeId),
-}
-
-/// One Raft node plus what its host persists.
-struct Host {
-    raft: Node,
-    disk: Disk,
-    /// Disk before the last handled input's persist batch, and that batch:
-    /// a torn-write crash replays only a prefix of the batch onto it.
-    pre_batch: Disk,
-    last_batch: Vec<PersistRecord>,
-    /// Harness index; the Raft id is `idx + 1`.
-    idx: usize,
-    voters: Vec<NodeId>,
-    seed: u64,
-    /// Restarts so far; varies the Raft PRNG seed per life.
-    lives: u64,
-    chk: Rc<RefCell<Checker>>,
-}
-
-fn raft_id(idx: usize) -> NodeId {
-    idx as NodeId + 1
-}
-
-impl Host {
-    fn start(
-        idx: usize,
-        voters: Vec<NodeId>,
-        seed: u64,
-        lives: u64,
-        disk: Disk,
-        chk: Rc<RefCell<Checker>>,
-    ) -> Self {
-        let cfg = Config {
-            id: raft_id(idx),
-            voters: voters.clone(),
-            election_ticks: 10,
-            heartbeat_ticks: 2,
-            seed: sim::Rng::new(seed ^ ((idx as u64) << 32) ^ (lives << 48)).next_u64(),
-        };
-        let raft = Node::restore(cfg, disk.hs, disk.snap.clone(), disk.log.clone());
-        {
-            let mut c = chk.borrow_mut();
-            let sm = disk.snap.as_ref().map_or_else(Vec::new, |s| c.image(s));
-            if c.applied.len() <= idx {
-                c.applied.resize(idx + 1, Vec::new());
-            }
-            c.applied[idx] = sm;
-        }
-        Host {
-            raft,
-            pre_batch: disk.clone(),
-            last_batch: Vec::new(),
-            disk,
-            idx,
-            voters,
-            seed,
-            lives,
-            chk,
-        }
-    }
-
-    fn on_new_leader(&self, c: &mut Checker) {
-        let (id, term) = (self.raft.id(), self.raft.term());
-        if let Some(&other) = c.leaders.get(&term) {
-            if other != id {
-                c.fail(format!(
-                    "election safety: {other} and {id} lead term {term}"
-                ));
-            }
-        }
-        c.leaders.insert(term, id);
-        let base = self.raft.snapshot().map_or(0, |s| s.index);
-        for e in c.committed.iter().filter(|e| e.index > base) {
-            if self.raft.entry(e.index) != Some(e) {
-                let msg =
-                    format!("leader completeness: leader {id} (term {term}) lacks committed {e:?}");
-                c.fail(msg);
-                return;
-            }
-        }
-    }
-
-    /// Follows the host contract in `fleetr_raft`'s crate docs and checks the
-    /// output against the global view.
-    fn process(&mut self, out: Output, c: &mut Checker) -> Vec<Message> {
-        let id = self.raft.id();
-        if out.rejected > 0 {
-            c.fail(format!(
-                "validation: node {id} rejected {} message(s) from correct peers",
-                out.rejected
-            ));
-        }
-        self.pre_batch = self.disk.clone();
-        let mut batch = Vec::new();
-        if let Some(s) = out.snapshot {
-            let image = c.image(&s);
-            if image.len() as Index != s.index || image[..] != c.committed[..image.len()] {
-                c.fail(format!(
-                    "state machine safety: node {id} got a snapshot at {} that is not a prefix of the applied entries",
-                    s.index
-                ));
-            }
-            batch.push(PersistRecord::Snapshot(s));
-            batch.last().expect("just pushed").apply(&mut self.disk);
-            if image.len() > c.applied[self.idx].len() {
-                c.applied[self.idx] = image;
-                c.stats.snapshots_installed += 1;
-            }
-        }
-        if let Some(hs) = out.hard_state {
-            batch.push(PersistRecord::HardState(hs));
-            batch.last().expect("just pushed").apply(&mut self.disk);
-        }
-        for e in out.persist {
-            batch.push(PersistRecord::Entry(e));
-            batch.last().expect("just pushed").apply(&mut self.disk);
-        }
-        self.last_batch = batch;
-        for e in out.apply {
-            if e.index != c.applied[self.idx].len() as Index + 1 {
-                c.fail(format!("node {id} applied {} out of order", e.index));
-            }
-            match c.committed.get(e.index as usize - 1) {
-                Some(prev) if *prev != e => {
-                    let msg = format!(
-                        "state machine safety: node {id} applied {e:?}, another applied {prev:?}"
-                    );
-                    c.fail(msg);
-                }
-                Some(_) => {}
-                None => {
-                    c.stats.conf_changes += e.conf.is_some() as usize;
-                    c.committed.push(e.clone());
-                }
-            }
-            c.applied[self.idx].push(e);
-        }
-        for r in out.reads {
-            let floor = c.reads.remove(&r.ctx).expect("read was issued");
-            if let Some(index) = r.index {
-                if (index as usize) < floor {
-                    c.fail(format!(
-                        "linearizability: node {id} served read {} at index {index}, but {floor} entries were committed before it was issued",
-                        r.ctx
-                    ));
-                }
-                c.stats.reads_served += 1;
-            }
-        }
-        if out.transfer == Some(TransferOutcome::Sent) {
-            c.stats.transfers_sent += 1;
-        }
-        out.messages
-    }
-}
-
-impl sim::Node for Host {
-    type Msg = Message;
-    type Cmd = Cmd;
-
-    fn handle(
-        &mut self,
-        _now: sim::Time,
-        input: sim::Input<Message, Cmd>,
-    ) -> Vec<(usize, Message)> {
-        let chk = self.chk.clone();
-        let mut c = chk.borrow_mut();
-        let input = match input {
-            sim::Input::Tick => Input::Tick,
-            sim::Input::Message { msg, .. } => Input::Message(msg),
-            sim::Input::Command(Cmd::Propose(n)) => Input::Propose(n.to_be_bytes().to_vec()),
-            sim::Input::Command(Cmd::Compact) => {
-                let sm = c.applied[self.idx].clone();
-                let index = sm.len() as Index;
-                let data = (c.images.len() as u64).to_be_bytes().to_vec();
-                c.images.push(sm);
-                Input::Compact { index, data }
-            }
-            sim::Input::Command(Cmd::ReadIndex(ctx)) => {
-                let floor = c.committed.len();
-                c.reads.insert(ctx, floor);
-                Input::ReadIndex(ctx)
-            }
-            sim::Input::Command(Cmd::Conf(cc)) => Input::ProposeConf(cc),
-            sim::Input::Command(Cmd::Transfer(to)) => Input::TransferLeadership { to },
-        };
-        let was_leader = self.raft.role() == Role::Leader;
-        let out = self.raft.step(input);
-        let msgs = self.process(out, &mut c);
-        if self.raft.role() == Role::Leader && !was_leader {
-            self.on_new_leader(&mut c);
-        }
-        msgs.into_iter().map(|m| ((m.to - 1) as usize, m)).collect()
-    }
-
-    fn recover(&self) -> Self {
-        Host::start(
-            self.idx,
-            self.voters.clone(),
-            self.seed,
-            self.lives + 1,
-            self.disk.clone(),
-            self.chk.clone(),
-        )
-    }
-
-    fn last_persist_record_lens(&self) -> Vec<usize> {
-        self.last_batch.iter().map(PersistRecord::len).collect()
-    }
-
-    fn recover_torn(&self, tear: sim::TornWrite) -> Self {
-        // Only the whole records of the surviving prefix replay onto the
-        // pre-batch disk; the partial tail record is discarded, as length
-        // framing with a checksum would discard it on a real disk.
-        let mut disk = self.pre_batch.clone();
-        let keep = tear.keep_records.min(self.last_batch.len());
-        for record in &self.last_batch[..keep] {
-            record.apply(&mut disk);
-        }
-        Host::start(
-            self.idx,
-            self.voters.clone(),
-            self.seed,
-            self.lives + 1,
-            disk,
-            self.chk.clone(),
-        )
-    }
-}
-
-/// A Raft cluster on the harness plus the run's global checks and workload.
-struct Cluster {
-    sim: sim::Sim<Host>,
-    chk: Rc<RefCell<Checker>>,
-    next_data: u64,
-    seq: u64,
-    /// Random proposals, compactions, reads and conf changes each step.
-    workload: bool,
-}
-
-impl Cluster {
-    /// `voters` initial voters plus two spare nodes that membership changes
-    /// can add.
-    fn new(voters: u64, seed: u64, faults: sim::Faults) -> Self {
-        Self::with_pool(voters, voters + 2, seed, faults)
-    }
-
-    /// `voters` initial voters (`1..=voters`) in a pool of `pool` hosts; the
-    /// rest start as non-members a membership change can bring in.
-    fn with_pool(voters: u64, pool: u64, seed: u64, faults: sim::Faults) -> Self {
-        let chk = Rc::new(RefCell::new(Checker::default()));
-        let initial: Vec<NodeId> = (1..=voters).collect();
-        let hosts = (0..pool as usize)
-            .map(|idx| Host::start(idx, initial.clone(), seed, 0, Disk::default(), chk.clone()))
-            .collect();
-        Cluster {
-            sim: sim::Sim::new(hosts, seed, faults),
-            chk,
-            next_data: 0,
-            seq: 0,
-            workload: true,
-        }
-    }
-
+impl SimWorkload for Cluster {
     /// No faults and no random workload: tests drive it by hand.
-    fn quiet(voters: u64, seed: u64) -> Self {
+    fn quiet(voters: u64, seed: u64) -> Cluster {
         let mut c = Cluster::new(voters, seed, sim::Faults::NONE);
         c.workload = false;
         c
@@ -445,68 +84,10 @@ impl Cluster {
         }
     }
 
-    fn check(&self) -> Result<(), String> {
-        match &self.chk.borrow().error {
-            Some(e) => Err(e.clone()),
-            None => Ok(()),
-        }
-    }
-
-    fn stats(&self) -> Stats {
-        self.chk.borrow().stats
-    }
-
-    fn committed(&self) -> Vec<Entry> {
-        self.chk.borrow().committed.clone()
-    }
-
-    /// The live Raft node with id `id`, or `None` while it is down.
-    fn node(&self, id: NodeId) -> Option<&Node> {
-        let idx = (id - 1) as usize;
-        self.sim.is_up(idx).then(|| &self.sim.node(idx).raft)
-    }
-
-    fn live(&self) -> impl Iterator<Item = &Node> {
-        (1..=self.sim.nodes().len() as NodeId).filter_map(|id| self.node(id))
-    }
-
-    /// The live leader with the highest term.
-    fn leader(&self) -> Option<NodeId> {
-        self.live()
-            .filter(|n| n.role() == Role::Leader)
-            .max_by_key(|n| n.term())
-            .map(|n| n.id())
-    }
-
-    /// Cut `id` off from every other node, or heal.
-    fn isolate(&mut self, id: NodeId, isolated: bool) {
-        match isolated {
-            true => self.sim.partition(&[(id - 1) as usize]),
-            false => self.sim.heal(),
-        }
-    }
-
-    fn command(&mut self, id: NodeId, cmd: Cmd) -> Result<(), String> {
-        self.sim.command((id - 1) as usize, cmd);
-        self.check()
-    }
-
-    /// Propose a unique payload at `id`.
-    fn propose(&mut self, id: NodeId) -> Result<(), String> {
-        self.next_data += 1;
-        self.command(id, Cmd::Propose(self.next_data))
-    }
-
-    fn read(&mut self, id: NodeId) -> Result<(), String> {
-        self.seq += 1;
-        self.command(id, Cmd::ReadIndex(self.seq))
-    }
-
     /// One tick: harness faults and delivery, then the random workload, then
     /// the log matching check.
     fn step(&mut self) -> Result<(), String> {
-        self.sim.step();
-        self.check()?;
+        self.sim_step()?;
         if self.workload {
             self.workload()?;
         }
@@ -579,113 +160,6 @@ impl Cluster {
             ConfChange::Remove(id)
         } else {
             ConfChange::AddLearner(id)
-        }
-    }
-
-    fn check_log_matching(&self) -> Result<(), String> {
-        let disks: Vec<&Disk> = self.sim.nodes().iter().map(|h| &h.disk).collect();
-        for (i, da) in disks.iter().enumerate() {
-            for (j, db) in disks.iter().enumerate().skip(i + 1) {
-                let lo = da.base().max(db.base()) + 1;
-                let hi = (da.base() + da.log.len() as Index).min(db.base() + db.log.len() as Index);
-                let Some(k) = (lo..=hi)
-                    .rev()
-                    .find(|&k| da.get(k).map(|e| e.term) == db.get(k).map(|e| e.term))
-                else {
-                    continue;
-                };
-                if (lo..=k).any(|x| da.get(x) != db.get(x)) {
-                    return Err(format!(
-                        "log matching: nodes {} and {} agree on index {k} but differ before it",
-                        raft_id(i),
-                        raft_id(j)
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Entries `id` has applied, per the checker.
-    fn applied(&self, id: NodeId) -> Vec<Entry> {
-        self.chk.borrow().applied[(id - 1) as usize].clone()
-    }
-
-    /// Membership of the latest committed conf entry, if any.
-    fn committed_membership(&self) -> Option<Membership> {
-        self.chk
-            .borrow()
-            .committed
-            .iter()
-            .rev()
-            .find_map(|e| e.conf.clone())
-    }
-
-    /// True once a conf entry satisfying `pred` has committed at an index
-    /// past `after` (a committed length captured before the change was
-    /// proposed, so an identical earlier change cannot satisfy this) and
-    /// at least one later entry has committed after it, so the
-    /// configuration is not merely the last thing the old quorum managed
-    /// to commit.
-    fn committed_conf_then_more(&self, after: usize, pred: impl Fn(&Membership) -> bool) -> bool {
-        let c = self.chk.borrow();
-        c.committed
-            .iter()
-            .enumerate()
-            .skip(after)
-            .rposition(|(_, e)| e.conf.as_ref().is_some_and(&pred))
-            .is_some_and(|i| after + i + 1 < c.committed.len())
-    }
-
-    /// Step until `done`, re-running `act` (propose data, retry a conf
-    /// change at whoever currently leads) every 25 steps. A conf proposal
-    /// can be refused (uncommitted change pending, leader has not committed
-    /// in its term, leader deposed) or lost with its leader, so scripted
-    /// scenarios retry instead of assuming one proposal lands.
-    fn drive_until(
-        &mut self,
-        max_steps: u64,
-        what: &str,
-        mut act: impl FnMut(&mut Self) -> Result<(), String>,
-        done: impl Fn(&Self) -> bool,
-    ) -> Result<(), String> {
-        for step in 0..max_steps {
-            if done(self) {
-                return Ok(());
-            }
-            if step % 25 == 0 {
-                act(self)?;
-            }
-            self.step()?;
-        }
-        match done(self) {
-            true => Ok(()),
-            false => Err(format!(
-                "liveness: {what} not reached in {max_steps} steps \
-                 (committed={}, applied={:?}, leader={:?}, membership={:?})",
-                self.committed().len(),
-                (1..=self.sim.nodes().len() as NodeId)
-                    .map(|id| self.applied(id).len())
-                    .collect::<Vec<_>>(),
-                self.leader(),
-                self.committed_membership(),
-            )),
-        }
-    }
-
-    /// Propose `cc` at the current leader, if there is one.
-    fn propose_conf(&mut self, cc: ConfChange) -> Result<(), String> {
-        match self.leader() {
-            Some(l) => self.command(l, Cmd::Conf(cc)),
-            None => Ok(()),
-        }
-    }
-
-    /// Propose one data entry at the current leader, if there is one.
-    fn propose_at_leader(&mut self) -> Result<(), String> {
-        match self.leader() {
-            Some(l) => self.propose(l),
-            None => Ok(()),
         }
     }
 
@@ -1024,7 +498,7 @@ fn checker_catches_divergent_apply_and_stale_read() {
     };
     chk.borrow_mut().committed = vec![entry(b"a")];
     chk.borrow_mut().reads.insert(9, 1);
-    let mut h = Host::start(0, vec![1, 2, 3], 0, 0, Disk::default(), chk.clone());
+    let mut h = Host::start(0, vec![1, 2, 3], 0, 0, Disk::default(), chk.clone(), false);
     let out = Output {
         apply: vec![entry(b"forged")],
         ..Output::default()
@@ -1115,7 +589,7 @@ fn torn_recovery_replays_only_the_surviving_prefix() {
     use sim::Node as _;
     let chk = Rc::new(RefCell::new(Checker::default()));
     chk.borrow_mut().images.push(Vec::new());
-    let mut h = Host::start(0, vec![1, 2, 3], 0, 0, Disk::default(), chk.clone());
+    let mut h = Host::start(0, vec![1, 2, 3], 0, 0, Disk::default(), chk.clone(), false);
     let entry = |index| Entry {
         term: 1,
         index,
