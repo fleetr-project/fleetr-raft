@@ -1,10 +1,14 @@
 //! Wire encoding of Raft messages.
 
+#[allow(dead_code)]
+mod common;
+
+use common::{Cluster, Cmd};
 use fleetr_raft::{
-    Body, ConfChange, Config, DecodeError, Entry, Input, Membership, Message, Node, NodeId,
-    SnapshotChunk, WIRE_VERSION,
+    Body, ConfChange, DecodeError, Entry, Membership, Message, NodeId, SnapshotChunk, WIRE_VERSION,
 };
-use std::collections::{BTreeSet, VecDeque};
+use fleetr_sim as sim;
+use std::collections::BTreeSet;
 
 fn set(ids: &[NodeId]) -> BTreeSet<NodeId> {
     ids.iter().copied().collect()
@@ -302,162 +306,103 @@ fn wire_rejects_invalid_memberships() {
     assert!(Message::decode(&snapshot_bytes(&[1], &[9], Some(&[2, 3]))).is_ok());
 }
 
-/// Drive a 3-node cluster with every message passed through the wire
-/// encoding, including a snapshot for a node that missed compacted entries
-/// and an `AddLearner` change whose `conf: Some(..)` entry crosses the wire.
+/// Drive a 3-node cluster (plus a spare host for the membership change)
+/// through the shared `fleetr-sim` harness in `tests/common`, with seeded
+/// message faults (drop, duplicate, delay/reorder) and every sent message
+/// passed through the wire encoding. The scenario still covers a snapshot
+/// for a node that missed compacted entries and an `AddLearner` change
+/// whose `conf: Some(..)` entry crosses the wire; the shared checker also
+/// asserts the usual safety properties throughout.
 ///
-/// shortcut: this is a hand-rolled fault-free loop, not the `fleetr-sim`
-/// harness from `tests/sim.rs`, which lives in another test crate and is not
-/// shared. Revisit by moving the harness into `tests/common/` when a second
-/// test needs it.
+/// The per-kind `encoded == sent` assertion is what catches a host that
+/// skips the encoding for one message kind: such a kind would be sent but
+/// never counted as encoded. A field corrupted by encode/decode is caught
+/// by the exact round-trip assertion in the host.
 #[test]
 fn wire_round_trips_simulated_traffic() {
-    let voters = vec![1, 2, 3];
-    let mut nodes: Vec<Node> = voters
-        .iter()
-        .map(|&id| {
-            Node::new(Config {
-                id,
-                voters: voters.clone(),
-                election_ticks: 10,
-                heartbeat_ticks: 2,
-                seed: 17 + id,
-            })
-        })
-        .collect();
-    let mut queue: VecDeque<Message> = VecDeque::new();
-    let mut seen = BTreeSet::new();
-    let mut cut_off: Option<NodeId> = Some(3);
-    let mut delivered = 0u32;
-
-    fn pump(
-        nodes: &mut [Node],
-        queue: &mut VecDeque<Message>,
-        seen: &mut BTreeSet<&'static str>,
-        cut_off: Option<NodeId>,
-        delivered: &mut u32,
-    ) {
-        while let Some(m) = queue.pop_front() {
-            let bytes = m.encode();
-            let back = Message::decode(&bytes).expect("decode delivered message");
-            assert_eq!(back, m);
-            seen.insert(match &m.body {
-                Body::PreVote { .. } => "prevote",
-                Body::PreVoteResp { .. } => "prevote_resp",
-                Body::Vote { .. } => "vote",
-                Body::VoteResp { .. } => "vote_resp",
-                Body::Append { entries, .. } if entries.iter().any(|e| e.conf.is_some()) => {
-                    "append_conf"
-                }
-                Body::Append { entries, .. } if !entries.is_empty() => "append",
-                Body::Append { .. } => "heartbeat",
-                Body::AppendResp { .. } => "append_resp",
-                Body::SnapshotChunk(_) => "snapshot",
-                Body::SnapshotResp { .. } => "snapshot_resp",
-                Body::ReadProbe { .. } => "read_probe",
-                Body::ReadProbeResp { .. } => "read_probe_resp",
-                Body::TimeoutNow => "timeout_now",
-            });
-            // Node 4 is only a membership-change target: it has no Node here.
-            if m.to as usize > nodes.len() || Some(m.to) == cut_off || Some(m.from) == cut_off {
-                continue;
-            }
-            *delivered += 1;
-            let out = nodes[m.to as usize - 1].step(Input::Message(back));
-            queue.extend(out.messages);
-        }
-    }
-
-    let step = |nodes: &mut Vec<Node>,
-                queue: &mut VecDeque<Message>,
-                seen: &mut BTreeSet<&'static str>,
-                cut_off: Option<NodeId>,
-                input: Input,
-                to: usize,
-                delivered: &mut u32| {
-        let out = nodes[to].step(input);
-        queue.extend(out.messages);
-        pump(nodes, queue, seen, cut_off, delivered);
+    let faults = sim::Faults {
+        drop: 100,
+        duplicate: 50,
+        max_delay: 4,
+        ..sim::Faults::NONE
     };
-
-    for _ in 0..60 {
-        for i in 0..3 {
-            step(
-                &mut nodes,
-                &mut queue,
-                &mut seen,
-                cut_off,
-                Input::Tick,
-                i,
-                &mut delivered,
-            );
-        }
+    let mut c = Cluster::with_pool_wire(3, 4, 17, faults, true);
+    c.workload = false;
+    // Node 3 is cut off until its missed entries are compacted away.
+    c.isolate(3, true);
+    c.drive_until(
+        2000,
+        "a leader among the reachable nodes",
+        |_| Ok(()),
+        |c| c.leader().is_some_and(|l| l != 3),
+    )
+    .unwrap();
+    let leader = c.leader().expect("leader");
+    for _ in 0..10 {
+        c.propose(leader).unwrap();
     }
-    let leader = nodes
-        .iter()
-        .find(|n| n.leader() == Some(n.id()))
-        .expect("a leader is elected")
-        .id() as usize
-        - 1;
-    for k in 0..10u8 {
-        step(
-            &mut nodes,
-            &mut queue,
-            &mut seen,
-            cut_off,
-            Input::Propose(vec![k; 5]),
-            leader,
-            &mut delivered,
-        );
-    }
-    step(
-        &mut nodes,
-        &mut queue,
-        &mut seen,
-        cut_off,
-        Input::ProposeConf(ConfChange::AddLearner(4)),
-        leader,
-        &mut delivered,
-    );
-    step(
-        &mut nodes,
-        &mut queue,
-        &mut seen,
-        cut_off,
-        Input::ReadIndex(1),
-        leader,
-        &mut delivered,
-    );
-    // Compact the leader's log (data is opaque to Raft), then reconnect the
-    // lagging node so it needs a snapshot.
-    let commit = nodes[leader].commit();
-    step(
-        &mut nodes,
-        &mut queue,
-        &mut seen,
-        cut_off,
-        Input::Compact {
-            index: commit,
-            data: vec![9; 40],
+    c.drive_until(
+        2000,
+        "proposals committed",
+        |c| c.propose_at_leader(),
+        |c| c.committed().len() >= 11,
+    )
+    .unwrap();
+    // AddLearner(4): its conf entry crosses the wire to the spare host.
+    // Retried at whoever leads, since a conf proposal can be refused while
+    // an earlier change is uncommitted or its leader is deposed.
+    c.drive_until(
+        3000,
+        "AddLearner(4) committed",
+        |c| {
+            c.propose_conf(ConfChange::AddLearner(4))?;
+            c.propose_at_leader()
         },
-        leader,
-        &mut delivered,
-    );
-    cut_off = None;
-    for _ in 0..40 {
-        for i in 0..3 {
-            step(
-                &mut nodes,
-                &mut queue,
-                &mut seen,
-                cut_off,
-                Input::Tick,
-                i,
-                &mut delivered,
-            );
-        }
+        |c| {
+            c.committed_membership()
+                .is_some_and(|m| m.learners.contains(&4))
+        },
+    )
+    .unwrap();
+    c.drive_until(
+        2000,
+        "a ReadIndex read served",
+        |c| match c.leader() {
+            Some(l) => c.read(l),
+            None => Ok(()),
+        },
+        |c| c.stats().reads_served >= 1,
+    )
+    .unwrap();
+    // Compact the leader's log (data is opaque to Raft), then reconnect the
+    // lagging node so it needs a snapshot. Re-compacting at whoever leads
+    // covers a leader change after the heal; the snapshot kind is counted
+    // when sent, even if that copy is then dropped.
+    if let Some(l) = c.leader() {
+        c.command(l, Cmd::Compact).unwrap();
     }
-    assert!(delivered > 50, "only {delivered} messages delivered");
+    c.isolate(3, false);
+    c.drive_until(
+        3000,
+        "node 3 caught up via snapshot",
+        |c| match c.leader() {
+            Some(l) => c.command(l, Cmd::Compact),
+            None => Ok(()),
+        },
+        |c| c.sent("snapshot") > 0 && c.applied(3) == c.committed(),
+    )
+    .unwrap();
+
+    let st = c.sim.stats();
+    assert!(
+        st.dropped > 0 && st.duplicated > 0 && st.reordered > 0,
+        "message faults never fired: {st:?}"
+    );
+    assert!(
+        c.delivered() > 50,
+        "only {} messages delivered",
+        c.delivered()
+    );
     for kind in [
         "prevote",
         "prevote_resp",
@@ -472,9 +417,11 @@ fn wire_round_trips_simulated_traffic() {
         "read_probe",
         "read_probe_resp",
     ] {
-        assert!(
-            seen.contains(kind),
-            "traffic never carried {kind}: {seen:?}"
+        assert!(c.sent(kind) > 0, "traffic never carried {kind}");
+        assert_eq!(
+            c.encoded(kind),
+            c.sent(kind),
+            "not every {kind} message passed through the wire encoding"
         );
     }
 }
